@@ -1,8 +1,8 @@
 #include "history.h"
 #include "display_toggle_core.h"
+#include "json.hpp"
 #include <windows.h>
 #include <fstream>
-#include <sstream>
 #include <algorithm>
 #include <ctime>
 #include <cstdio>
@@ -10,19 +10,6 @@
 static const wchar_t* HISTORY_DIR_SUFFIX = L"history\\";
 static const wchar_t* HISTORY_META_NAME = L"history.json";
 static const size_t MAX_ENTRIES = 50;
-
-// Simple JSON parser/writer for history metadata
-// Format: array of objects with id, timestamp, action, profileName, file
-
-static std::wstring EscapeJson(const std::wstring& s) {
-    std::wstring result;
-    for (wchar_t c : s) {
-        if (c == L'"') result += L"\\\"";
-        else if (c == L'\\') result += L"\\\\";
-        else result += c;
-    }
-    return result;
-}
 
 static std::wstring GetHistoryDir() {
     std::wstring dir = GetDataDir() + HISTORY_DIR_SUFFIX;
@@ -34,133 +21,69 @@ static std::wstring GetHistoryMetaPath() {
     return GetHistoryDir() + HISTORY_META_NAME;
 }
 
-static std::wstring ParseJsonString(const std::wstring& json, size_t& pos) {
-    std::wstring result;
-    if (pos >= json.size() || json[pos] != L'"') return result;
-    pos++; // skip opening quote
-    while (pos < json.size() && json[pos] != L'"') {
-        if (json[pos] == L'\\' && pos + 1 < json.size()) {
-            pos++;
-            result += json[pos];
-        } else {
-            result += json[pos];
-        }
-        pos++;
-    }
-    if (pos < json.size()) pos++; // skip closing quote
+static std::string WcsToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), NULL, 0, NULL, NULL);
+    if (len <= 0) return {};
+    std::string result(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), &result[0], len, NULL, NULL);
     return result;
 }
 
-static void SkipWhitespace(const std::wstring& json, size_t& pos) {
-    while (pos < json.size() && (json[pos] == L' ' || json[pos] == L'\n' || json[pos] == L'\r' || json[pos] == L'\t'))
-        pos++;
-}
-
-static std::vector<HistoryEntry> ParseHistoryJson(const std::wstring& json) {
-    std::vector<HistoryEntry> entries;
-    size_t pos = 0;
-    SkipWhitespace(json, pos);
-    if (pos >= json.size() || json[pos] != L'[') return entries;
-    pos++;
-
-    while (pos < json.size()) {
-        SkipWhitespace(json, pos);
-        if (pos >= json.size()) break;
-        if (json[pos] == L']') break;
-        if (json[pos] == L',') { pos++; continue; }
-        if (json[pos] != L'{') { pos++; continue; }
-        pos++; // skip '{'
-
-        HistoryEntry entry = {};
-        bool found = true;
-
-        while (pos < json.size()) {
-            SkipWhitespace(json, pos);
-            if (pos >= json.size()) break;
-            if (json[pos] == L'}') { pos++; break; }
-            if (json[pos] == L',') { pos++; continue; }
-
-            std::wstring key = ParseJsonString(json, pos);
-            SkipWhitespace(json, pos);
-            if (pos < json.size() && json[pos] == L':') pos++;
-            SkipWhitespace(json, pos);
-
-            if (key == L"id") entry.id = ParseJsonString(json, pos);
-            else if (key == L"timestamp") entry.timestamp = ParseJsonString(json, pos);
-            else if (key == L"action") {
-                std::wstring val = ParseJsonString(json, pos);
-                entry.action = (val == L"overwrite") ? HistoryAction::Overwrite : HistoryAction::Delete;
-            }
-            else if (key == L"profileName") entry.profileName = ParseJsonString(json, pos);
-            else if (key == L"file") entry.file = ParseJsonString(json, pos);
-            else {
-                // skip unknown value
-                if (pos < json.size() && json[pos] == L'"') ParseJsonString(json, pos);
-                else { while (pos < json.size() && json[pos] != L',' && json[pos] != L'}') pos++; }
-            }
-        }
-        if (found) entries.push_back(entry);
-    }
-    return entries;
-}
-
-static std::wstring WriteHistoryJson(const std::vector<HistoryEntry>& entries) {
-    std::wstring json = L"[\n";
-    for (size_t i = 0; i < entries.size(); i++) {
-        const auto& e = entries[i];
-        const wchar_t* actionStr = (e.action == HistoryAction::Overwrite) ? L"overwrite" : L"delete";
-        json += L"  {\n";
-        json += L"    \"id\": \"" + EscapeJson(e.id) + L"\",\n";
-        json += L"    \"timestamp\": \"" + EscapeJson(e.timestamp) + L"\",\n";
-        json += L"    \"action\": \"";
-        json += actionStr;
-        json += L"\",\n";
-        json += L"    \"profileName\": \"" + EscapeJson(e.profileName) + L"\",\n";
-        json += L"    \"file\": \"" + EscapeJson(e.file) + L"\"\n";
-        json += L"  }";
-        if (i + 1 < entries.size()) json += L",";
-        json += L"\n";
-    }
-    json += L"]\n";
-    return json;
+static std::wstring Utf8ToWcs(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    if (len <= 0) return {};
+    std::wstring result(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &result[0], len);
+    return result;
 }
 
 static std::vector<HistoryEntry> LoadMetadata() {
     std::ifstream file(GetHistoryMetaPath().c_str(), std::ios::binary);
     if (!file) return {};
 
-    std::wstring json;
-    file.seekg(0, std::ios::end);
-    auto size = file.tellg();
-    file.seekg(0, std::ios::beg);
+    try {
+        nlohmann::json j = nlohmann::json::parse(file);
+        std::vector<HistoryEntry> entries;
+        if (!j.is_array()) return {};
 
-    // Read as UTF-8 and convert
-    std::string utf8(size, '\0');
-    file.read(utf8.data(), size);
-    file.close();
-
-    // UTF-8 to wstring
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), (int)utf8.size(), NULL, 0);
-    if (wlen <= 0) return {};
-    json.resize(wlen);
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), (int)utf8.size(), &json[0], wlen);
-
-    return ParseHistoryJson(json);
+        for (const auto& item : j) {
+            HistoryEntry entry = {};
+            if (item.contains("id")) entry.id = Utf8ToWcs(item["id"].get<std::string>());
+            if (item.contains("timestamp")) entry.timestamp = Utf8ToWcs(item["timestamp"].get<std::string>());
+            if (item.contains("action")) {
+                std::string act = item["action"].get<std::string>();
+                entry.action = (act == "overwrite") ? HistoryAction::Overwrite : HistoryAction::Delete;
+            }
+            if (item.contains("profileName")) entry.profileName = Utf8ToWcs(item["profileName"].get<std::string>());
+            if (item.contains("file")) entry.file = Utf8ToWcs(item["file"].get<std::string>());
+            entries.push_back(entry);
+        }
+        return entries;
+    } catch (...) {
+        return {};
+    }
 }
 
 static bool SaveMetadata(const std::vector<HistoryEntry>& entries) {
-    std::wstring json = WriteHistoryJson(entries);
+    nlohmann::json j = nlohmann::json::array();
 
-    // wstring to UTF-8
-    int utf8len = WideCharToMultiByte(CP_UTF8, 0, json.c_str(), (int)json.size(), NULL, 0, NULL, NULL);
-    if (utf8len <= 0) return false;
-    std::string utf8(utf8len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, json.c_str(), (int)json.size(), &utf8[0], utf8len, NULL, NULL);
+    for (const auto& e : entries) {
+        j.push_back({
+            {"id", WcsToUtf8(e.id)},
+            {"timestamp", WcsToUtf8(e.timestamp)},
+            {"action", e.action == HistoryAction::Overwrite ? "overwrite" : "delete"},
+            {"profileName", WcsToUtf8(e.profileName)},
+            {"file", WcsToUtf8(e.file)}
+        });
+    }
 
+    std::string jsonStr = j.dump(2);
     std::wstring tmpPath = GetHistoryMetaPath() + L".tmp";
     std::ofstream file(tmpPath.c_str(), std::ios::binary);
     if (!file) return false;
-    file.write(utf8.data(), utf8.size());
+    file.write(jsonStr.data(), jsonStr.size());
     file.flush();
     if (!file.good()) {
         _wremove(tmpPath.c_str());
