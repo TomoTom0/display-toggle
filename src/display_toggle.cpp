@@ -4,6 +4,8 @@
 #include <iostream>
 #include <fstream>
 #include <string>
+#include <sstream>
+#include <iomanip>
 #include <shellapi.h>
 #include "display_toggle_core.h"
 
@@ -94,7 +96,7 @@ bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
     // nameCount > pathCount means old format (no names section)
     // Old format: pathCount, modeCount, paths[], modes[]
     // New format: pathCount, modeCount, nameCount, names[], paths[], modes[]
-    if (nameCount > pathCount || nameCount > 16) {
+    if (nameCount > pathCount) {
         // Old format - no names, seek back
         file.seekg(nameCountPos);
     } else {
@@ -372,8 +374,17 @@ int GenerateLaunchers() {
         // "_"で始まるプロファイルはスキップ
         if (name.empty() || name[0] == L'_') continue;
 
-        // nameをナロー文字列に変換
-        std::string narrowName(name.begin(), name.end());
+        // プロファイル名をワイド文字リテラル用に16進エスケープ
+        std::ostringstream nameHexEsc;
+        nameHexEsc << "L\"";
+        for (wchar_t wc : name) {
+            if (wc >= 0x20 && wc < 0x7F && wc != '"' && wc != '\\') {
+                nameHexEsc << static_cast<char>(wc);
+            } else {
+                nameHexEsc << "\\x" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned int>(wc);
+            }
+        }
+        nameHexEsc << "\"";
 
         // ランチャーソースを生成
         std::wstring srcPath = L"bin\\individual\\" + name + L".cpp";
@@ -383,12 +394,13 @@ int GenerateLaunchers() {
         src << "#include <windows.h>" << std::endl;
         src << "#include <string>" << std::endl;
         src << "int main() {" << std::endl;
+        src << "    const wchar_t profileName[] = " << nameHexEsc.str() << ";" << std::endl;
         src << "    wchar_t selfPath[MAX_PATH];" << std::endl;
         src << "    GetModuleFileNameW(NULL, selfPath, MAX_PATH);" << std::endl;
         src << "    std::wstring dir(selfPath);" << std::endl;
         src << "    size_t pos = dir.find_last_of(L\"\\\\/\");" << std::endl;
         src << "    if (pos != std::wstring::npos) dir = dir.substr(0, pos);" << std::endl;
-        src << "    std::wstring cmd = dir + L\"\\\\display_toggle.exe load \\\"" << narrowName << "\\\"\";" << std::endl;
+        src << "    std::wstring cmd = dir + L\"\\\\display_toggle.exe load \\\"\" + std::wstring(profileName) + L\"\\\"\";" << std::endl;
         src << "    std::wstring parentDir = dir.substr(0, dir.find_last_of(L\"\\\\/\"));" << std::endl;
         src << "    std::wstring projectRoot = parentDir.substr(0, parentDir.find_last_of(L\"\\\\/\"));" << std::endl;
         src << "    STARTUPINFOW si = {sizeof(si)};" << std::endl;
