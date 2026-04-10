@@ -1,6 +1,3 @@
 dist/
 bin/
-*.exe
-*.o
-*.bin
 tmp/
