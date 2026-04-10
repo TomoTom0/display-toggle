@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shlobj.h>
 #include <vector>
 #include <iostream>
 #include <fstream>
@@ -8,24 +9,34 @@
 
 #pragma comment(lib, "User32.lib")
 
-const wchar_t* PROFILES_DIR = L"profiles\\";
+std::wstring GetDataDir() {
+    static std::wstring dataDir;
+    if (dataDir.empty()) {
+        wchar_t appData[MAX_PATH];
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appData))) {
+            dataDir = std::wstring(appData) + L"\\easy-display-switcher\\";
+            CreateDirectoryW(dataDir.c_str(), nullptr);
+        }
+    }
+    return dataDir;
+}
 
 std::wstring GetProfilePath(const std::wstring& name) {
-    // パス区切りが含まれていればそのまま使用
     if (name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) {
         return name;
     }
-    // 名前のみの場合はprofilesディレクトリに保存
-    return std::wstring(PROFILES_DIR) + name + L".bin";
+    return GetDataDir() + L"profiles\\" + name + L".bin";
 }
 
 bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                       const std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
                       const std::wstring& filepath,
-                      const std::vector<std::wstring>& names = {}) {
-    std::ofstream file(filepath.c_str(), std::ios::binary);
+                      const std::vector<std::wstring>& names) {
+    // Write to temp file first, then rename for atomic save
+    std::wstring tmpPath = filepath + L".tmp";
+    std::ofstream file(tmpPath.c_str(), std::ios::binary);
     if (!file) {
-        std::wcout << L"Failed to open file: " << filepath << std::endl;
+        std::wcout << L"Failed to open file: " << tmpPath << std::endl;
         return false;
     }
 
@@ -48,7 +59,17 @@ bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
     file.write(reinterpret_cast<const char*>(modes.data()), modeCount * sizeof(DISPLAYCONFIG_MODE_INFO));
 
     file.flush();
-    return file.good();
+    if (!file.good()) {
+        _wremove(tmpPath.c_str());
+        return false;
+    }
+    file.close();
+
+    if (!MoveFileExW(tmpPath.c_str(), filepath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        _wremove(tmpPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
@@ -162,8 +183,12 @@ int ListDisplays() {
 }
 
 int ListProfiles() {
+    std::wstring profilesDir = GetDataDir() + L"profiles\\";
+    CreateDirectoryW(profilesDir.c_str(), nullptr);
+
     WIN32_FIND_DATAW findData;
-    HANDLE hFind = FindFirstFileW(L"profiles\\*.bin", &findData);
+    std::wstring searchPath = profilesDir + L"*.bin";
+    HANDLE hFind = FindFirstFileW(searchPath.c_str(), &findData);
     if (hFind == INVALID_HANDLE_VALUE) {
         std::wcout << L"No profiles found." << std::endl;
         return 0;
@@ -254,7 +279,8 @@ int SaveProfile(const std::wstring& name) {
         activePaths[i].targetInfo.modeInfoIdx = newTargetIdx;
     }
 
-    CreateDirectoryW(L"profiles", nullptr);
+    CreateDirectoryW(GetDataDir().c_str(), nullptr);
+    CreateDirectoryW((GetDataDir() + L"profiles").c_str(), nullptr);
 
     // Get friendly names for active paths
     std::vector<std::wstring> friendlyNames;
@@ -330,7 +356,9 @@ int GenerateLaunchers() {
     }
 
     WIN32_FIND_DATAW findData;
-    HANDLE hFind = FindFirstFileW(L"profiles\\*.bin", &findData);
+    std::wstring profilesDir = GetDataDir() + L"profiles\\";
+    std::wstring searchPath = profilesDir + L"*.bin";
+    HANDLE hFind = FindFirstFileW(searchPath.c_str(), &findData);
     if (hFind == INVALID_HANDLE_VALUE) {
         std::wcout << L"No profiles found." << std::endl;
         return 1;
@@ -360,7 +388,7 @@ int GenerateLaunchers() {
         src << "    std::wstring dir(selfPath);" << std::endl;
         src << "    size_t pos = dir.find_last_of(L\"\\\\/\");" << std::endl;
         src << "    if (pos != std::wstring::npos) dir = dir.substr(0, pos);" << std::endl;
-        src << "    std::wstring cmd = dir + L\"\\\\display_toggle.exe load " << narrowName << "\";" << std::endl;
+        src << "    std::wstring cmd = dir + L\"\\\\display_toggle.exe load \\\"" << narrowName << "\\\"\";" << std::endl;
         src << "    std::wstring parentDir = dir.substr(0, dir.find_last_of(L\"\\\\/\"));" << std::endl;
         src << "    std::wstring projectRoot = parentDir.substr(0, parentDir.find_last_of(L\"\\\\/\"));" << std::endl;
         src << "    STARTUPINFOW si = {sizeof(si)};" << std::endl;
@@ -376,7 +404,7 @@ int GenerateLaunchers() {
         src.close();
 
         // g++でコンパイル
-        std::wstring compileCmd = L"g++ -o " + exePath + L" " + srcPath + L" -static -mwindows";
+        std::wstring compileCmd = L"g++ -o \"" + exePath + L"\" \"" + srcPath + L"\" -static -mwindows";
         int ret = _wsystem(compileCmd.c_str());
 
         // ソースファイルを削除
@@ -456,8 +484,11 @@ int DisableDisplay(const std::wstring& targetPart) {
 
 std::vector<ProfileInfo> GetProfileList() {
     std::vector<ProfileInfo> result;
+    std::wstring profilesDir = GetDataDir() + L"profiles\\";
+    CreateDirectoryW(profilesDir.c_str(), nullptr);
+    std::wstring searchPath = profilesDir + L"*.bin";
     WIN32_FIND_DATAW findData;
-    HANDLE hFind = FindFirstFileW(L"profiles\\*.bin", &findData);
+    HANDLE hFind = FindFirstFileW(searchPath.c_str(), &findData);
     if (hFind == INVALID_HANDLE_VALUE) return result;
 
     do {

@@ -512,7 +512,7 @@ static void UpdateHistoryPreview(HWND hPreview, int selIndex) {
     // Parse the binary data to show display info
     std::vector<unsigned char> data;
     if (HistoryLoadEntry(entry.file, data)) {
-        std::wstring tempPath = L"history\\temp_preview.bin";
+        std::wstring tempPath = GetDataDir() + L"history\\temp_preview.bin";
         {
             std::ofstream f(tempPath.c_str(), std::ios::binary);
             if (f) {
@@ -1090,20 +1090,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hInst = hInstance;
 
     // Set working directory to project root (parent of exe's directory)
-    // so that profiles/ and history/ are found regardless of launch method
+    // for bin/ and dist/ access
     {
         wchar_t exePath[MAX_PATH];
         GetModuleFileNameW(NULL, exePath, MAX_PATH);
         std::wstring dir(exePath);
         size_t pos = dir.find_last_of(L"\\/");
         if (pos != std::wstring::npos) dir = dir.substr(0, pos);
-        // If exe is in dist/, go up one level to project root
         pos = dir.find_last_of(L"\\/");
         if (pos != std::wstring::npos) {
-            std::wstring parent = dir.substr(0, pos);
-            if (GetFileAttributesW((parent + L"\\profiles").c_str()) != INVALID_FILE_ATTRIBUTES) {
-                SetCurrentDirectoryW(parent.c_str());
-            }
+            SetCurrentDirectoryW(dir.substr(0, pos).c_str());
         }
     }
 

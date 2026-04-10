@@ -4,12 +4,13 @@
 #include <vector>
 #include <string>
 
-extern const wchar_t* PROFILES_DIR;
+std::wstring GetDataDir();
 
 std::wstring GetProfilePath(const std::wstring& name);
 bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                       const std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
-                      const std::wstring& filepath);
+                      const std::wstring& filepath,
+                      const std::vector<std::wstring>& names = {});
 bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                     std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
                     const std::wstring& filepath,
