@@ -1,0 +1,1179 @@
+#include <windows.h>
+#include <commctrl.h>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <algorithm>
+#include "display_toggle_core.h"
+#include "history.h"
+
+#pragma comment(lib, "User32.lib")
+#pragma comment(lib, "Comctl32.lib")
+
+// --- Control IDs ---
+#define IDC_LIST_PROFILES     1001
+#define IDC_STATUS_TEXT       1002
+#define IDC_LAYOUT            1003
+#define IDC_LBL_DETAILS       1005
+#define IDC_DETAILS_TEXT      1006
+#define IDC_EDIT_PROFILE_NAME 1010
+#define IDC_BTN_SAVE          1011
+#define IDC_BTN_LOAD          1012
+#define IDC_BTN_EDIT          1013
+#define IDC_BTN_REFRESH       1014
+
+// Menu IDs
+#define IDM_EDIT_OVERWRITE    2011
+#define IDM_EDIT_SAVE_NEW     2012
+#define IDM_EDIT_LOAD_IGNORE  2013
+#define IDM_EDIT_COPY         2005
+#define IDM_EDIT_RENAME       2006
+#define IDM_EDIT_DELETE       2007
+#define IDM_ADV_GENERATE      2008
+#define IDM_ADV_OPEN_BIN      2009
+#define IDM_ADV_HISTORY       2010
+
+// Dialog IDs
+#define IDC_EDIT_NAME         3001
+#define IDC_BTN_OK            3002
+
+// History dialog IDs
+#define IDC_HIST_LIST         4001
+#define IDC_HIST_PREVIEW      4002
+#define IDC_HIST_RESTORE      4003
+
+static HINSTANCE g_hInst;
+static HWND g_hMainWnd;
+static HWND g_hStatus;
+static HWND g_hProfileList;
+static HWND g_hLayout;
+static HWND g_hDetailsText;
+static HMENU g_hMenuBar;
+static HWND g_hEditProfileName;
+static HWND g_hBtnSave;
+static HWND g_hBtnLoad;
+static HWND g_hBtnEdit;
+static HWND g_hBtnRefresh;
+static HWND g_hLblProfiles;
+static HWND g_hLblLayout;
+static HWND g_hLblDetails;
+static HFONT g_hFont;
+static HFONT g_hFontBold;
+static std::wstring g_statusText = L"Ready";
+static std::vector<DisplayInfo> g_currentDisplays;
+static std::vector<DisplayInfo> g_presentDisplays;
+static std::wstring g_selectedProfile;
+static bool g_isPresentSelected = true;
+
+// --- Font helpers ---
+
+static void CreateFonts() {
+    g_hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+    g_hFontBold = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+}
+
+static void SetFont(HWND hwnd) {
+    SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+}
+
+static void SetFontBold(HWND hwnd) {
+    SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+}
+
+// --- Control helpers ---
+
+static HWND CreateBtn(HWND parent, const wchar_t* text, int id, int x, int y, int w, int h) {
+    HWND btn = CreateWindowExW(0, L"BUTTON", text,
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
+    SetFont(btn);
+    return btn;
+}
+
+static HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h) {
+    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
+    SetFont(edit);
+    return edit;
+}
+
+static HWND CreateListBox(HWND parent, int id, int x, int y, int w, int h) {
+    HWND lb = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+        WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL,
+        x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
+    SetFont(lb);
+    return lb;
+}
+
+static HWND CreateLabel(HWND parent, const wchar_t* text, int x, int y, int w, int h) {
+    HWND label = CreateWindowExW(0, L"STATIC", text,
+        WS_CHILD | WS_VISIBLE,
+        x, y, w, h, parent, NULL, g_hInst, NULL);
+    SetFont(label);
+    return label;
+}
+
+static HWND CreateBoldLabel(HWND parent, const wchar_t* text, int x, int y, int w, int h) {
+    HWND label = CreateWindowExW(0, L"STATIC", text,
+        WS_CHILD | WS_VISIBLE,
+        x, y, w, h, parent, NULL, g_hInst, NULL);
+    SetFontBold(label);
+    return label;
+}
+
+static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h) {
+    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
+        x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
+    SetFont(edit);
+    return edit;
+}
+
+// --- Status bar ---
+
+static void SetStatus(const std::wstring& text) {
+    g_statusText = text;
+    InvalidateRect(g_hStatus, NULL, TRUE);
+}
+
+// --- Loadability check ---
+
+static int CountAvailableDisplays(const std::vector<DisplayInfo>& profileDisplays) {
+    int count = 0;
+    for (auto& pd : profileDisplays) {
+        for (auto& cd : g_presentDisplays) {
+            if (cd.friendlyName == pd.friendlyName &&
+                cd.width == pd.width && cd.height == pd.height) {
+                count++;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+static bool IsProfileLoadable(const std::vector<DisplayInfo>& profileDisplays) {
+    if (profileDisplays.size() != g_presentDisplays.size()) return false;
+    return CountAvailableDisplays(profileDisplays) == (int)profileDisplays.size();
+}
+
+// --- Present / Profile list ---
+
+static void RefreshPresent() {
+    g_presentDisplays = GetCurrentDisplayList();
+}
+
+static void RefreshProfileList() {
+    int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < count; i++) {
+        std::wstring* p = (std::wstring*)SendMessageW(g_hProfileList, LB_GETITEMDATA, i, 0);
+        delete p;
+    }
+
+    SendMessageW(g_hProfileList, LB_RESETCONTENT, 0, 0);
+
+    // Add present as first entry
+    std::wstring presentText = L"present (" + std::to_wstring(g_presentDisplays.size()) + L" displays)";
+    int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)presentText.c_str());
+    SendMessageW(g_hProfileList, LB_SETITEMDATA, idx, (LPARAM)new std::wstring(L""));
+
+    // Add saved profiles with availability info
+    auto profiles = GetProfileList();
+    for (auto& p : profiles) {
+        auto displays = GetProfileDisplayList(p.name);
+        int available = CountAvailableDisplays(displays);
+        std::wstring entry = p.name + L"  (" + std::to_wstring(available) + L"/" + std::to_wstring(p.displayCount) + L")";
+        int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)entry.c_str());
+        SendMessageW(g_hProfileList, LB_SETITEMDATA, idx, (LPARAM)new std::wstring(p.name));
+    }
+
+    // Re-select current item
+    if (g_isPresentSelected) {
+        SendMessageW(g_hProfileList, LB_SETCURSEL, 0, 0);
+    } else if (!g_selectedProfile.empty()) {
+        for (int i = 0; i < (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0); i++) {
+            std::wstring* p = (std::wstring*)SendMessageW(g_hProfileList, LB_GETITEMDATA, i, 0);
+            if (p && *p == g_selectedProfile) {
+                SendMessageW(g_hProfileList, LB_SETCURSEL, i, 0);
+                return;
+            }
+        }
+    }
+}
+
+static void CleanupProfileListData() {
+    int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < count; i++) {
+        std::wstring* p = (std::wstring*)SendMessageW(g_hProfileList, LB_GETITEMDATA, i, 0);
+        delete p;
+    }
+}
+
+// --- Update right pane ---
+
+static void UpdateDetails() {
+    if (g_currentDisplays.empty()) {
+        SetWindowTextW(g_hDetailsText, L"");
+        return;
+    }
+
+    std::wstring text;
+    for (size_t i = 0; i < g_currentDisplays.size(); i++) {
+        auto& d = g_currentDisplays[i];
+        text += L"- " + d.friendlyName +
+            L"  " + std::to_wstring(d.width) + L"x" + std::to_wstring(d.height) +
+            L"  (" + std::to_wstring(d.x) + L"," + std::to_wstring(d.y) + L")\r\n";
+    }
+    SetWindowTextW(g_hDetailsText, text.c_str());
+}
+
+static void GeneratePresentDefaultName() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%ddisplays_%04d%02d%02d_%02d%02d",
+        (int)g_presentDisplays.size(),
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    SetWindowTextW(g_hEditProfileName, buf);
+}
+
+static void SelectPresent() {
+    g_isPresentSelected = true;
+    g_selectedProfile.clear();
+    g_currentDisplays = g_presentDisplays;
+    InvalidateRect(g_hLayout, NULL, TRUE);
+    UpdateDetails();
+    GeneratePresentDefaultName();
+    EnableWindow(g_hBtnSave, TRUE);
+    EnableWindow(g_hBtnLoad, FALSE);
+    EnableWindow(g_hBtnEdit, FALSE);
+}
+
+static void SelectProfile(const std::wstring& name) {
+    g_isPresentSelected = false;
+    g_selectedProfile = name;
+    g_currentDisplays = GetProfileDisplayList(name);
+    InvalidateRect(g_hLayout, NULL, TRUE);
+    UpdateDetails();
+    SetWindowTextW(g_hEditProfileName, name.c_str());
+    bool loadable = IsProfileLoadable(g_currentDisplays);
+    EnableWindow(g_hBtnSave, TRUE);
+    EnableWindow(g_hBtnLoad, loadable);
+    EnableWindow(g_hBtnEdit, TRUE);
+}
+
+// --- Menu bar creation ---
+
+static void CreateMenuBar(HWND hwnd) {
+    g_hMenuBar = CreateMenu();
+
+    // Save New (direct action, not dropdown)
+    AppendMenuW(g_hMenuBar, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save New");
+
+    // Advanced (dropdown)
+    HMENU hAdv = CreatePopupMenu();
+    AppendMenuW(hAdv, MF_STRING, IDM_ADV_GENERATE, L"Generate individual exe");
+    AppendMenuW(hAdv, MF_STRING, IDM_ADV_OPEN_BIN, L"Open bin folder");
+    AppendMenuW(hAdv, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hAdv, MF_STRING, IDM_ADV_HISTORY, L"History");
+    AppendMenuW(g_hMenuBar, MF_POPUP, (UINT_PTR)hAdv, L"Advanced");
+
+    SetMenu(hwnd, g_hMenuBar);
+}
+
+// --- Status bar window proc ---
+
+static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+
+        FillRect(hdc, &rc, (HBRUSH)(COLOR_BTNFACE + 1));
+
+        HPEN hPen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNSHADOW));
+        HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
+        MoveToEx(hdc, 0, 0, NULL);
+        LineTo(hdc, rc.right, 0);
+        SelectObject(hdc, hOldPen);
+        DeleteObject(hPen);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_hFont);
+        rc.left += 12;
+        rc.top += 4;
+        DrawTextW(hdc, g_statusText.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- Layout visualization ---
+
+static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+
+    FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+
+    HPEN hBorder = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNSHADOW));
+    HPEN hOldPen = (HPEN)SelectObject(hdc, hBorder);
+    HBRUSH hOldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Rectangle(hdc, 0, 0, rc.right, rc.bottom);
+    SelectObject(hdc, hOldBrush);
+    SelectObject(hdc, hOldPen);
+    DeleteObject(hBorder);
+
+    if (g_currentDisplays.empty()) {
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_hFont);
+        RECT textRc = rc;
+        DrawTextW(hdc, L"No display information", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    LONG minX = 0, minY = 0, maxX = 0, maxY = 0;
+    for (auto& d : g_currentDisplays) {
+        if (d.x < minX) minX = d.x;
+        if (d.y < minY) minY = d.y;
+        if (d.x + d.width > maxX) maxX = d.x + d.width;
+        if (d.y + d.height > maxY) maxY = d.y + d.height;
+    }
+    LONG totalW = maxX - minX;
+    LONG totalH = maxY - minY;
+    if (totalW == 0 || totalH == 0) return;
+
+    int pad = 20;
+    int drawW = rc.right - pad * 2;
+    int drawH = rc.bottom - pad * 2;
+
+    double scaleX = (double)drawW / totalW;
+    double scaleY = (double)drawH / totalH;
+    double scale = (scaleX < scaleY) ? scaleX : scaleY;
+
+    int offX = pad + (int)((drawW - totalW * scale) / 2);
+    int offY = pad + (int)((drawH - totalH * scale) / 2);
+
+    HBRUSH hMonitorBg = CreateSolidBrush(RGB(200, 220, 255));
+    HPEN hMonitorBorder = CreatePen(PS_SOLID, 2, RGB(80, 120, 200));
+
+    for (auto& d : g_currentDisplays) {
+        int mx = offX + (int)((d.x - minX) * scale);
+        int my = offY + (int)((d.y - minY) * scale);
+        int mw = (int)(d.width * scale);
+        int mh = (int)(d.height * scale);
+
+        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
+        HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
+        Rectangle(hdc, mx, my, mx + mw, my + mh);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_hFont);
+
+        RECT textRc = { mx, my, mx + mw, my + mh };
+        RECT nameRc = textRc;
+        nameRc.bottom = nameRc.top + (mh / 2);
+        DrawTextW(hdc, d.friendlyName.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        std::wstring res = std::to_wstring(d.width) + L"x" + std::to_wstring(d.height);
+        RECT resRc = textRc;
+        resRc.top = resRc.top + (mh / 2);
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, hOldP);
+        SelectObject(hdc, hOldB);
+    }
+
+    DeleteObject(hMonitorBorder);
+    DeleteObject(hMonitorBg);
+}
+
+static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        DrawMonitorLayout(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- Save dialog ---
+
+struct SaveDialogParams {
+    std::wstring profileName;
+    bool isOverwrite;
+};
+
+static LRESULT CALLBACK SaveDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
+        SaveDialogParams* params = (SaveDialogParams*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)params);
+
+        CreateLabel(hwnd, L"Profile name:", 10, 12, 120, 22);
+        HWND hEdit = CreateEdit(hwnd, IDC_EDIT_NAME, 10, 38, 270, 26);
+
+        if (params && params->isOverwrite) {
+            SetWindowTextW(hEdit, params->profileName.c_str());
+        }
+
+        CreateBtn(hwnd, L"Save", IDC_BTN_OK, 100, 75, 90, 32);
+        CreateBtn(hwnd, L"Cancel", IDCANCEL, 200, 75, 90, 32);
+        SetFocus(hEdit);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_BTN_OK: {
+            wchar_t buf[256] = {};
+            GetDlgItemTextW(hwnd, IDC_EDIT_NAME, buf, 256);
+            std::wstring name(buf);
+            if (name.empty()) {
+                MessageBoxW(hwnd, L"Enter a profile name.", L"Error", MB_OK);
+                return 0;
+            }
+
+            // Check if profile exists (for history snapshot)
+            if (ProfileExists(name)) {
+                std::vector<unsigned char> data;
+                if (ReadProfileBinary(name, data)) {
+                    HistorySaveSnapshot(name, HistoryAction::Overwrite, data);
+                }
+            }
+
+            int r = SaveProfile(name);
+            if (r == 0) {
+                SetStatus(L"Saved: " + name);
+                RefreshProfileList();
+                SelectProfile(name);
+                EnableWindow(g_hMainWnd, TRUE);
+                DestroyWindow(hwnd);
+            } else {
+                MessageBoxW(hwnd, L"Save failed.", L"Error", MB_OK);
+            }
+            return 0;
+        }
+        case IDCANCEL:
+            EnableWindow(g_hMainWnd, TRUE);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        EnableWindow(g_hMainWnd, TRUE);
+        SetForegroundWindow(g_hMainWnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- History dialog ---
+
+static std::vector<HistoryEntry> g_historyEntries;
+static int g_historySelIndex = -1;
+
+static void RefreshHistoryList(HWND hList) {
+    SendMessageW(hList, LB_RESETCONTENT, 0, 0);
+    g_historyEntries = HistoryGetEntries();
+
+    for (auto& e : g_historyEntries) {
+        const wchar_t* actionStr = (e.action == HistoryAction::Overwrite) ? L"Overwrite" : L"Delete";
+        std::wstring line = e.timestamp + L"  |  " + std::wstring(actionStr) + L"  |  " + e.profileName;
+        SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)line.c_str());
+    }
+}
+
+static void UpdateHistoryPreview(HWND hPreview, int selIndex) {
+    if (selIndex < 0 || selIndex >= (int)g_historyEntries.size()) {
+        SetWindowTextW(hPreview, L"");
+        return;
+    }
+
+    auto& entry = g_historyEntries[selIndex];
+    std::wstring text = L"Profile: " + entry.profileName + L"\r\n";
+    text += L"Action: " + std::wstring((entry.action == HistoryAction::Overwrite) ? L"Overwrite" : L"Delete") + L"\r\n";
+    text += L"Time: " + entry.timestamp + L"\r\n\r\n";
+
+    // Parse the binary data to show display info
+    std::vector<unsigned char> data;
+    if (HistoryLoadEntry(entry.file, data)) {
+        std::wstring tempPath = GetDataDir() + L"history\\temp_preview.bin";
+        {
+            std::ofstream f(tempPath.c_str(), std::ios::binary);
+            if (f) {
+                f.write(reinterpret_cast<const char*>(data.data()), data.size());
+            }
+        }
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        std::vector<std::wstring> names;
+        if (LoadSavedState(paths, modes, tempPath, &names)) {
+            for (size_t i = 0; i < paths.size(); i++) {
+                std::wstring fn = (i < names.size()) ? names[i] : L"Unknown";
+                LONG x = 0, y = 0, w = 0, h = 0;
+                if (paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                    paths[i].sourceInfo.modeInfoIdx < modes.size()) {
+                    auto& mode = modes[paths[i].sourceInfo.modeInfoIdx];
+                    if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                        x = mode.sourceMode.position.x;
+                        y = mode.sourceMode.position.y;
+                        w = mode.sourceMode.width;
+                        h = mode.sourceMode.height;
+                    }
+                }
+                text += L"- " + fn + L"  " + std::to_wstring(w) + L"x" + std::to_wstring(h) +
+                    L"  (" + std::to_wstring(x) + L"," + std::to_wstring(y) + L")\r\n";
+            }
+        }
+        DeleteFileW(tempPath.c_str());
+    }
+
+    SetWindowTextW(hPreview, text.c_str());
+}
+
+static LRESULT CALLBACK HistoryDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        CreateLabel(hwnd, L"History (newest first):", 10, 10, 400, 20);
+
+        HWND hList = CreateListBox(hwnd, IDC_HIST_LIST, 10, 34, 460, 150);
+
+        CreateLabel(hwnd, L"Preview:", 10, 192, 100, 20);
+        HWND hPreview = CreateMultiLineEdit(hwnd, IDC_HIST_PREVIEW, 10, 214, 460, 130);
+
+        CreateBtn(hwnd, L"Restore", IDC_HIST_RESTORE, 300, 354, 90, 32);
+        CreateBtn(hwnd, L"Close", IDCANCEL, 400, 354, 70, 32);
+
+        RefreshHistoryList(hList);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_HIST_LIST:
+            if (HIWORD(wParam) == LBN_SELCHANGE) {
+                HWND hList = GetDlgItem(hwnd, IDC_HIST_LIST);
+                int sel = (int)SendMessageW(hList, LB_GETCURSEL, 0, 0);
+                g_historySelIndex = sel;
+                UpdateHistoryPreview(GetDlgItem(hwnd, IDC_HIST_PREVIEW), sel);
+            }
+            return 0;
+        case IDC_HIST_RESTORE: {
+            if (g_historySelIndex < 0 || g_historySelIndex >= (int)g_historyEntries.size()) {
+                MessageBoxW(hwnd, L"Select a history entry to restore.", L"Error", MB_OK);
+                return 0;
+            }
+            auto& entry = g_historyEntries[g_historySelIndex];
+
+            std::wstring msg = L"Restore profile \"" + entry.profileName + L"\" from history?\n";
+            msg += L"This will overwrite the current profile if it exists.";
+
+            if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Restore", MB_YESNO) == IDYES) {
+                if (ProfileExists(entry.profileName)) {
+                    std::vector<unsigned char> currentData;
+                    if (ReadProfileBinary(entry.profileName, currentData)) {
+                        HistorySaveSnapshot(entry.profileName, HistoryAction::Overwrite, currentData);
+                    }
+                }
+
+                if (HistoryRestore(entry.file, entry.profileName)) {
+                    SetStatus(L"Restored: " + entry.profileName);
+                    RefreshProfileList();
+                    if (g_selectedProfile == entry.profileName) {
+                        SelectProfile(entry.profileName);
+                    }
+                    MessageBoxW(hwnd, L"Profile restored.", L"Success", MB_OK);
+                    RefreshHistoryList(GetDlgItem(hwnd, IDC_HIST_LIST));
+                    SetWindowTextW(GetDlgItem(hwnd, IDC_HIST_PREVIEW), L"");
+                    g_historySelIndex = -1;
+                } else {
+                    MessageBoxW(hwnd, L"Restore failed.", L"Error", MB_OK);
+                }
+            }
+            return 0;
+        }
+        case IDCANCEL:
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        EnableWindow(g_hMainWnd, TRUE);
+        SetForegroundWindow(g_hMainWnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- Name input dialog (for copy/rename) ---
+
+struct NameDialogParams {
+    const wchar_t* prompt;
+    std::wstring defaultValue;
+    std::wstring sourceName;
+    bool isRename;
+};
+
+static LRESULT CALLBACK NameInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
+        NameDialogParams* params = (NameDialogParams*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)params);
+
+        CreateLabel(hwnd, params->prompt, 10, 12, 300, 22);
+        HWND hEdit = CreateEdit(hwnd, IDC_EDIT_NAME, 10, 38, 300, 26);
+        if (!params->defaultValue.empty()) {
+            SetWindowTextW(hEdit, params->defaultValue.c_str());
+        }
+        CreateBtn(hwnd, L"OK", IDC_BTN_OK, 120, 75, 90, 32);
+        CreateBtn(hwnd, L"Cancel", IDCANCEL, 220, 75, 90, 32);
+        SetFocus(hEdit);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_BTN_OK: {
+            wchar_t buf[256] = {};
+            GetDlgItemTextW(hwnd, IDC_EDIT_NAME, buf, 256);
+            std::wstring newName(buf);
+            if (newName.empty()) {
+                MessageBoxW(hwnd, L"Enter a name.", L"Error", MB_OK);
+                return 0;
+            }
+            NameDialogParams* params = (NameDialogParams*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+            if (params->isRename) {
+                if (ProfileExists(newName)) {
+                    MessageBoxW(hwnd, L"A profile with that name already exists.", L"Error", MB_OK);
+                    return 0;
+                }
+                int r = RenameProfile(params->sourceName, newName);
+                if (r == 0) {
+                    SetStatus(L"Renamed: " + params->sourceName + L" -> " + newName);
+                    g_selectedProfile = newName;
+                    RefreshProfileList();
+                    SelectProfile(newName);
+                    EnableWindow(g_hMainWnd, TRUE);
+                    DestroyWindow(hwnd);
+                } else {
+                    MessageBoxW(hwnd, L"Rename failed.", L"Error", MB_OK);
+                }
+            } else {
+                if (ProfileExists(newName)) {
+                    MessageBoxW(hwnd, L"A profile with that name already exists.", L"Error", MB_OK);
+                    return 0;
+                }
+                int r = CopyProfile(params->sourceName, newName);
+                if (r == 0) {
+                    SetStatus(L"Copied: " + params->sourceName + L" -> " + newName);
+                    RefreshProfileList();
+                    EnableWindow(g_hMainWnd, TRUE);
+                    DestroyWindow(hwnd);
+                } else {
+                    MessageBoxW(hwnd, L"Copy failed.", L"Error", MB_OK);
+                }
+            }
+            return 0;
+        }
+        case IDCANCEL:
+            EnableWindow(g_hMainWnd, TRUE);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        EnableWindow(g_hMainWnd, TRUE);
+        SetForegroundWindow(g_hMainWnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- Overwrite confirmation helper ---
+
+static void DoOverwrite(HWND hwnd) {
+    if (g_isPresentSelected || g_selectedProfile.empty()) {
+        MessageBoxW(hwnd, L"Select a profile first.", L"Error", MB_OK);
+        return;
+    }
+    std::wstring msg = L"Overwrite layout of profile \"" + g_selectedProfile + L"\" with current display config?";
+    if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Overwrite", MB_YESNO) == IDYES) {
+        std::vector<unsigned char> data;
+        if (ReadProfileBinary(g_selectedProfile, data)) {
+            HistorySaveSnapshot(g_selectedProfile, HistoryAction::Overwrite, data);
+        }
+        int r = SaveProfile(g_selectedProfile);
+        SetStatus(r == 0 ? L"Saved: " + g_selectedProfile : L"Save failed");
+        if (r == 0) {
+            SelectProfile(g_selectedProfile);
+        }
+    }
+}
+
+// --- Main Window ---
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_hMainWnd = hwnd;
+        CreateFonts();
+        HistoryInit();
+
+        CreateMenuBar(hwnd);
+
+        // Create all controls at dummy position; WM_SIZE will layout them
+        g_hLblProfiles = CreateBoldLabel(hwnd, L"Profiles:", 0, 0, 100, 20);
+        g_hProfileList = CreateListBox(hwnd, IDC_LIST_PROFILES, 0, 0, 100, 100);
+        g_hBtnRefresh = CreateBtn(hwnd, L"Refresh", IDC_BTN_REFRESH, 0, 0, 80, 26);
+
+        g_hLblLayout = CreateBoldLabel(hwnd, L"Monitor Layout:", 0, 0, 100, 20);
+        g_hLayout = CreateWindowExW(0, L"DisplayMenuLayout", L"",
+            WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, hwnd, (HMENU)IDC_LAYOUT, g_hInst, NULL);
+
+        g_hLblDetails = CreateBoldLabel(hwnd, L"Details:", 0, 0, 100, 20);
+        g_hEditProfileName = CreateEdit(hwnd, IDC_EDIT_PROFILE_NAME, 0, 0, 100, 26);
+        g_hBtnSave = CreateBtn(hwnd, L"Save", IDC_BTN_SAVE, 0, 0, 60, 26);
+        g_hBtnLoad = CreateBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
+        g_hBtnEdit = CreateWindowExW(0, L"BUTTON", L"Edit \u25BC",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 65, 26, hwnd, (HMENU)(intptr_t)IDC_BTN_EDIT, g_hInst, NULL);
+        SetFont(g_hBtnEdit);
+
+        g_hDetailsText = CreateMultiLineEdit(hwnd, IDC_DETAILS_TEXT, 0, 0, 100, 100);
+
+        g_hStatus = CreateWindowExW(0, L"DisplayMenuStatus", L"Ready",
+            WS_CHILD | WS_VISIBLE, 0, 0, 100, 28, hwnd, (HMENU)IDC_STATUS_TEXT, g_hInst, NULL);
+        SetFont(g_hStatus);
+
+        // Initialize present state and profile list
+        RefreshPresent();
+        RefreshProfileList();
+        SelectPresent();
+
+        // Trigger initial layout
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMinTrackSize.x = 700;
+        mmi->ptMinTrackSize.y = 400;
+        return 0;
+    }
+    case WM_SIZE: {
+        int W = LOWORD(lParam);
+        int H = HIWORD(lParam);
+        if (W <= 0 || H <= 0) return 0;
+
+        const int PAD = 12;
+        const int LEFT_W = 180;
+        const int LABEL_H = 18;
+        const int GAP = 6;
+        const int STATUS_H = 26;
+        const int BTN_H = 26;
+        const int REFRESH_H = 26;
+
+        int rightX = LEFT_W + PAD * 2;
+        int rightW = W - rightX - PAD;
+        if (rightW < 200) rightW = 200;
+
+        int contentBottom = H - STATUS_H;
+
+        // === Left pane ===
+        int lblY = PAD;
+        MoveWindow(g_hLblProfiles, PAD, lblY, LEFT_W, LABEL_H, TRUE);
+
+        int refreshY = contentBottom - PAD - REFRESH_H;
+        int listY = lblY + LABEL_H + GAP;
+        int listH = refreshY - listY - GAP;
+        if (listH < 50) listH = 50;
+        MoveWindow(g_hProfileList, PAD, listY, LEFT_W, listH, TRUE);
+        MoveWindow(g_hBtnRefresh, PAD, refreshY, LEFT_W, REFRESH_H, TRUE);
+
+        // === Right pane ===
+        // Layout section (upper)
+        MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
+
+        int layoutY = PAD + LABEL_H + GAP;
+        int detailTextH = 60;
+        int controlsH = LABEL_H + GAP + BTN_H + GAP;
+        int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
+        if (layoutH < 80) layoutH = 80;
+
+        MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
+
+        // Controls row: "Details:" | [name input] | [Save] [Load] [Edit]
+        int ctrlRowY = layoutY + layoutH + PAD;
+        int lblW = 55;
+        MoveWindow(g_hLblDetails, rightX, ctrlRowY + 4, lblW, LABEL_H, TRUE);
+
+        int btnW1 = 60;
+        int btnW2 = 65;
+        int btnGap = 4;
+        int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
+        int inputX = rightX + lblW + GAP;
+        int buttonsX = rightX + rightW - buttonsW;
+        int inputW = buttonsX - inputX - GAP;
+        if (inputW < 80) inputW = 80;
+
+        MoveWindow(g_hEditProfileName, inputX, ctrlRowY, inputW, BTN_H, TRUE);
+        MoveWindow(g_hBtnSave, buttonsX, ctrlRowY, btnW1, BTN_H, TRUE);
+        MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
+        MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
+
+        // Details text (fixed small height)
+        int detailY = ctrlRowY + BTN_H + GAP;
+        MoveWindow(g_hDetailsText, rightX, detailY, rightW, detailTextH, TRUE);
+
+        // Status bar
+        MoveWindow(g_hStatus, 0, H - STATUS_H, W, STATUS_H, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        // --- Save button ---
+        case IDC_BTN_SAVE: {
+            if (g_isPresentSelected) {
+                // Save new profile from present
+                wchar_t buf[256] = {};
+                GetWindowTextW(g_hEditProfileName, buf, 256);
+                std::wstring name(buf);
+                if (name.empty()) {
+                    MessageBoxW(hwnd, L"Enter a profile name.", L"Error", MB_OK);
+                    return 0;
+                }
+                if (ProfileExists(name)) {
+                    std::wstring msg = L"Profile \"" + name + L"\" already exists. Overwrite?";
+                    if (MessageBoxW(hwnd, msg.c_str(), L"Confirm", MB_YESNO) != IDYES)
+                        return 0;
+                    std::vector<unsigned char> data;
+                    if (ReadProfileBinary(name, data)) {
+                        HistorySaveSnapshot(name, HistoryAction::Overwrite, data);
+                    }
+                }
+                int r = SaveProfile(name);
+                if (r == 0) {
+                    SetStatus(L"Saved: " + name);
+                    RefreshProfileList();
+                    SelectProfile(name);
+                } else {
+                    MessageBoxW(hwnd, L"Save failed.", L"Error", MB_OK);
+                }
+            } else {
+                // Save metadata (rename only, do not touch layout data)
+                wchar_t buf[256] = {};
+                GetWindowTextW(g_hEditProfileName, buf, 256);
+                std::wstring newName(buf);
+                if (newName.empty()) return 0;
+                if (newName != g_selectedProfile) {
+                    if (ProfileExists(newName)) {
+                        MessageBoxW(hwnd, L"A profile with that name already exists.", L"Error", MB_OK);
+                        return 0;
+                    }
+                    int r = RenameProfile(g_selectedProfile, newName);
+                    if (r == 0) {
+                        SetStatus(L"Renamed: " + g_selectedProfile + L" -> " + newName);
+                        g_selectedProfile = newName;
+                        RefreshProfileList();
+                    }
+                }
+            }
+            return 0;
+        }
+        // --- Load button ---
+        case IDC_BTN_LOAD: {
+            if (g_isPresentSelected || g_selectedProfile.empty()) return 0;
+            int r = LoadProfile(g_selectedProfile);
+            SetStatus(r == 0 ? L"Loaded: " + g_selectedProfile : L"Load failed");
+            if (r == 0) {
+                RefreshPresent();
+                RefreshProfileList();
+            }
+            return 0;
+        }
+        // --- Edit button (dropdown) ---
+        case IDC_BTN_EDIT: {
+            if (g_isPresentSelected) return 0;
+            RECT rc;
+            GetWindowRect(g_hBtnEdit, &rc);
+            POINT pt = { rc.left, rc.bottom };
+            HMENU hPopup = CreatePopupMenu();
+            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_OVERWRITE, L"Overwrite Layout");
+            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_COPY, L"Copy...");
+            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_RENAME, L"Rename...");
+            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_DELETE, L"Delete");
+            AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_LOAD_IGNORE, L"Load (ignore display name)");
+            TrackPopupMenu(hPopup, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, NULL);
+            DestroyMenu(hPopup);
+            return 0;
+        }
+        // --- Refresh button ---
+        case IDC_BTN_REFRESH: {
+            RefreshPresent();
+            RefreshProfileList();
+            if (g_isPresentSelected) {
+                SelectPresent();
+            }
+            SetStatus(L"Refreshed current display info");
+            return 0;
+        }
+        // --- Edit: Overwrite Layout (from menu) ---
+        case IDM_EDIT_OVERWRITE: {
+            DoOverwrite(hwnd);
+            return 0;
+        }
+        // --- Edit: Load (ignore display name) ---
+        case IDM_EDIT_LOAD_IGNORE: {
+            if (g_isPresentSelected || g_selectedProfile.empty()) {
+                MessageBoxW(hwnd, L"Select a profile first.", L"Error", MB_OK);
+                return 0;
+            }
+            int r = LoadProfile(g_selectedProfile);
+            SetStatus(r == 0 ? L"Loaded (ignoring display name): " + g_selectedProfile : L"Load failed");
+            if (r == 0) {
+                RefreshPresent();
+                RefreshProfileList();
+            }
+            return 0;
+        }
+        // --- Edit: Save New ---
+        case IDM_EDIT_SAVE_NEW: {
+            EnableWindow(g_hMainWnd, FALSE);
+            static SaveDialogParams params = { L"", false };
+            params.profileName = L"";
+            params.isOverwrite = false;
+            HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_Save",
+                L"Save New Profile",
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                CW_USEDEFAULT, CW_USEDEFAULT, 310, 155,
+                g_hMainWnd, NULL, g_hInst, &params);
+            ShowWindow(hDlg, SW_SHOW);
+            return 0;
+        }
+        // --- Edit: Copy ---
+        case IDM_EDIT_COPY: {
+            if (g_selectedProfile.empty()) {
+                MessageBoxW(hwnd, L"Select a profile first.", L"Error", MB_OK);
+                return 0;
+            }
+
+            EnableWindow(g_hMainWnd, FALSE);
+            static NameDialogParams copyParams = { L"Copy to name:", L"", L"", false };
+            copyParams.sourceName = g_selectedProfile;
+            copyParams.defaultValue = g_selectedProfile + L"_copy";
+            copyParams.isRename = false;
+
+            HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_NameInput",
+                L"Copy Profile",
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                CW_USEDEFAULT, CW_USEDEFAULT, 340, 155,
+                g_hMainWnd, NULL, g_hInst, &copyParams);
+            ShowWindow(hDlg, SW_SHOW);
+            return 0;
+        }
+        // --- Edit: Rename ---
+        case IDM_EDIT_RENAME: {
+            if (g_selectedProfile.empty()) {
+                MessageBoxW(hwnd, L"Select a profile first.", L"Error", MB_OK);
+                return 0;
+            }
+
+            EnableWindow(g_hMainWnd, FALSE);
+            static NameDialogParams renameParams = { L"New name:", L"", L"", true };
+            renameParams.sourceName = g_selectedProfile;
+            renameParams.defaultValue = g_selectedProfile;
+            renameParams.isRename = true;
+
+            HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_NameInput",
+                L"Rename Profile",
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                CW_USEDEFAULT, CW_USEDEFAULT, 340, 155,
+                g_hMainWnd, NULL, g_hInst, &renameParams);
+            ShowWindow(hDlg, SW_SHOW);
+            return 0;
+        }
+        // --- Edit: Delete ---
+        case IDM_EDIT_DELETE: {
+            if (g_selectedProfile.empty()) {
+                MessageBoxW(hwnd, L"Select a profile first.", L"Error", MB_OK);
+                return 0;
+            }
+            std::wstring msg = L"Delete profile \"" + g_selectedProfile + L"\"?\nThis action can be undone from History.";
+            if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Delete", MB_YESNO) == IDYES) {
+                std::vector<unsigned char> data;
+                if (ReadProfileBinary(g_selectedProfile, data)) {
+                    HistorySaveSnapshot(g_selectedProfile, HistoryAction::Delete, data);
+                }
+                int r = DeleteProfile(g_selectedProfile);
+                if (r == 0) {
+                    SetStatus(L"Deleted: " + g_selectedProfile);
+                    RefreshProfileList();
+                    SelectPresent();
+                } else {
+                    SetStatus(L"Delete failed");
+                }
+            }
+            return 0;
+        }
+        // --- Advanced: Generate ---
+        case IDM_ADV_GENERATE:
+            if (MessageBoxW(hwnd, L"Generate launchers?", L"Confirm", MB_YESNO) == IDYES) {
+                int r = GenerateLaunchers();
+                SetStatus(r == 0 ? L"Launchers generated" : L"Generation failed");
+            }
+            return 0;
+        // --- Advanced: Open bin ---
+        case IDM_ADV_OPEN_BIN:
+            ShellExecuteW(NULL, L"explore", L"bin\\individual", NULL, NULL, SW_SHOWNORMAL);
+            SetStatus(L"Opened bin/individual/ folder");
+            return 0;
+        // --- Advanced: History ---
+        case IDM_ADV_HISTORY: {
+            EnableWindow(g_hMainWnd, FALSE);
+            g_historySelIndex = -1;
+            HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_History",
+                L"History",
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                CW_USEDEFAULT, CW_USEDEFAULT, 500, 440,
+                g_hMainWnd, NULL, g_hInst, NULL);
+            ShowWindow(hDlg, SW_SHOW);
+            return 0;
+        }
+        // --- Profile list selection ---
+        case IDC_LIST_PROFILES:
+            if (HIWORD(wParam) == LBN_SELCHANGE) {
+                int sel = (int)SendMessageW(g_hProfileList, LB_GETCURSEL, 0, 0);
+                if (sel != LB_ERR) {
+                    std::wstring* pName = (std::wstring*)SendMessageW(g_hProfileList, LB_GETITEMDATA, sel, 0);
+                    if (pName) {
+                        if (pName->empty()) {
+                            SelectPresent();
+                        } else {
+                            SelectProfile(*pName);
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        CleanupProfileListData();
+        DeleteObject(g_hFont);
+        DeleteObject(g_hFontBold);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    g_hInst = hInstance;
+
+    // Set working directory to project root (parent of exe's directory)
+    // for bin/ and dist/ access
+    {
+        wchar_t exePath[MAX_PATH];
+        GetModuleFileNameW(NULL, exePath, MAX_PATH);
+        std::wstring dir(exePath);
+        size_t pos = dir.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) dir = dir.substr(0, pos);
+        pos = dir.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) {
+            SetCurrentDirectoryW(dir.substr(0, pos).c_str());
+        }
+    }
+
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    // Main window class
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = L"DisplayMenuClass";
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    RegisterClassExW(&wc);
+
+    // Save dialog class
+    WNDCLASSEXW wcSave = {};
+    wcSave.cbSize = sizeof(wcSave);
+    wcSave.lpfnWndProc = SaveDlgProc;
+    wcSave.hInstance = hInstance;
+    wcSave.lpszClassName = L"DisplayMenuClass_Save";
+    wcSave.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    RegisterClassExW(&wcSave);
+
+    // Name input dialog class
+    WNDCLASSEXW wcName = {};
+    wcName.cbSize = sizeof(wcName);
+    wcName.lpfnWndProc = NameInputDlgProc;
+    wcName.hInstance = hInstance;
+    wcName.lpszClassName = L"DisplayMenuClass_NameInput";
+    wcName.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    RegisterClassExW(&wcName);
+
+    // History dialog class
+    WNDCLASSEXW wcHist = {};
+    wcHist.cbSize = sizeof(wcHist);
+    wcHist.lpfnWndProc = HistoryDlgProc;
+    wcHist.hInstance = hInstance;
+    wcHist.lpszClassName = L"DisplayMenuClass_History";
+    wcHist.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    RegisterClassExW(&wcHist);
+
+    // Status bar class
+    WNDCLASSEXW wcStatus = {};
+    wcStatus.cbSize = sizeof(wcStatus);
+    wcStatus.lpfnWndProc = StatusProc;
+    wcStatus.hInstance = hInstance;
+    wcStatus.lpszClassName = L"DisplayMenuStatus";
+    wcStatus.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    RegisterClassExW(&wcStatus);
+
+    // Layout visualization class
+    WNDCLASSEXW wcLayout = {};
+    wcLayout.cbSize = sizeof(wcLayout);
+    wcLayout.lpfnWndProc = LayoutProc;
+    wcLayout.hInstance = hInstance;
+    wcLayout.lpszClassName = L"DisplayMenuLayout";
+    wcLayout.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    RegisterClassExW(&wcLayout);
+
+    HWND hwnd = CreateWindowExW(
+        0, L"DisplayMenuClass", L"Display Toggle",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
+        CW_USEDEFAULT, CW_USEDEFAULT, 700, 480,
+        NULL, NULL, hInstance, NULL
+    );
+
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    return (int)msg.wParam;
+}
