@@ -56,7 +56,7 @@ Details ラベルの右に配置:
 - Name input: プロファイル名の表示・編集
 - Save: present=新規保存 / profile=名前変更のみ（layout不変更）
 - Load: プロファイル適用（非互換時は無効化）
-- Edit (dropdown): Overwrite Layout / Copy / Rename / Delete / Load (ignore display name)
+- Edit (dropdown): Edit Layout / Overwrite Layout / Copy / Rename / Delete / Load (ignore display name)
 
 ### Details Text
 - 各モニターの詳細 (Friendly Name, 解像度, 位置) を固定高さで表示

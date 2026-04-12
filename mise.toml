@@ -1,14 +1,14 @@
 [tasks.build]
 description = "Build display_toggle.exe (CLI)"
-run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp -luser32 -lole32 -static'"
+run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static'"
 
 [tasks.build-menu]
 description = "Build display_menu.exe (GUI)"
-run = "cmd.exe /c 'g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/history.cpp -luser32 -lole32 -lcomctl32 -static -mwindows'"
+run = "cmd.exe /c 'g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp -luser32 -lole32 -lcomctl32 -static -mwindows'"
 
 [tasks.build-all]
 description = "Build all executables"
-run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp -luser32 -lole32 -static && g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/history.cpp -luser32 -lole32 -lcomctl32 -static -mwindows'"
+run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp -luser32 -lole32 -lcomctl32 -static -mwindows'"
 
 [tasks.list]
 description = "List active displays"
@@ -33,3 +33,7 @@ run = "cmd.exe /c \"dist/display_toggle.exe disable $1\""
 [tasks.generate]
 description = "Generate launcher exe for each profile in bin/individual/"
 run = "cmd.exe /c 'dist/display_toggle.exe generate'"
+
+[tasks.test]
+description = "Build and run unit tests"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe'"

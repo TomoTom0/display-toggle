@@ -36,6 +36,10 @@ struct DisplayInfo {
 
 std::vector<DisplayInfo> GetProfileDisplayList(const std::wstring& name);
 std::vector<DisplayInfo> GetCurrentDisplayList();
+int SaveModifiedProfile(const std::wstring& name,
+                        const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                        const std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+                        const std::vector<std::wstring>& names);
 int CopyProfile(const std::wstring& srcName, const std::wstring& dstName);
 int RenameProfile(const std::wstring& oldName, const std::wstring& newName);
 int DeleteProfile(const std::wstring& name);
