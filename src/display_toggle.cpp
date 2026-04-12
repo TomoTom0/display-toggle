@@ -324,16 +324,16 @@ int LoadProfile(const std::wstring& name) {
 
     std::wcout << L"Loading profile '" << name << L"' (" << savedPaths.size() << L" paths, " << savedModes.size() << L" modes)..." << std::endl;
 
-    // Get current display configuration (active paths only)
+    // Get current display configuration (all paths including inactive)
     UINT32 curPathCount, curModeCount;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &curPathCount, &curModeCount) != ERROR_SUCCESS) {
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &curPathCount, &curModeCount) != ERROR_SUCCESS) {
         return -2;
     }
 
     std::vector<DISPLAYCONFIG_PATH_INFO> curPaths(curPathCount);
     std::vector<DISPLAYCONFIG_MODE_INFO> curModes(curModeCount);
 
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &curPathCount, curPaths.data(),
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &curPathCount, curPaths.data(),
                            &curModeCount, curModes.data(), nullptr) != ERROR_SUCCESS) {
         return -3;
     }
@@ -389,6 +389,7 @@ int LoadProfile(const std::wstring& name) {
     }
 
     // Apply positions to current paths by matching friendly names
+    // Handles both active and inactive paths - inactive paths get activated
     for (UINT32 i = 0; i < curPathCount; i++) {
         DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
         targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
@@ -406,9 +407,28 @@ int LoadProfile(const std::wstring& name) {
             if (sd.name != fn) continue;
             if (sd.width == 0) continue;
 
-            if (curPaths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
-                curPaths[i].sourceInfo.modeInfoIdx < curModeCount) {
-                auto& mode = curModes[curPaths[i].sourceInfo.modeInfoIdx];
+            // Activate the path
+            curPaths[i].flags |= DISPLAYCONFIG_PATH_ACTIVE;
+
+            // Update or create source mode with saved position
+            UINT32 sourceIdx = curPaths[i].sourceInfo.modeInfoIdx;
+            if (sourceIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sourceIdx >= curModeCount) {
+                // Create new source mode for this path
+                DISPLAYCONFIG_MODE_INFO newMode = {};
+                newMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+                newMode.adapterId = curPaths[i].sourceInfo.adapterId;
+                newMode.id = curPaths[i].sourceInfo.id;
+                newMode.sourceMode.width = (UINT32)sd.width;
+                newMode.sourceMode.height = (UINT32)sd.height;
+                newMode.sourceMode.position.x = sd.x;
+                newMode.sourceMode.position.y = sd.y;
+
+                sourceIdx = (UINT32)curModes.size();
+                curModes.push_back(newMode);
+                curModeCount = (UINT32)curModes.size();
+                curPaths[i].sourceInfo.modeInfoIdx = sourceIdx;
+            } else {
+                auto& mode = curModes[sourceIdx];
                 if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
                     mode.sourceMode.position.x = sd.x;
                     mode.sourceMode.position.y = sd.y;
