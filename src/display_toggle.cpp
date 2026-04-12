@@ -344,6 +344,7 @@ int LoadProfile(const std::wstring& name) {
     struct SavedDisplay {
         std::wstring name;
         LONG x, y, width, height;
+        bool matched = false;
     };
     std::vector<SavedDisplay> saved;
 
@@ -401,6 +402,7 @@ int LoadProfile(const std::wstring& name) {
         }
 
         for (auto& sd : saved) {
+            if (sd.matched) continue;
             if (sd.name != fn) continue;
             if (sd.width == 0) continue;
 
@@ -412,6 +414,7 @@ int LoadProfile(const std::wstring& name) {
                     mode.sourceMode.position.y = sd.y;
                 }
             }
+            sd.matched = true;
             break;
         }
     }

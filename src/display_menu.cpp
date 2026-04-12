@@ -588,8 +588,8 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         GetClientRect(hwnd, &rc);
         if (my > rc.bottom - 60) return 0;
 
-        // Check active monitors for drag
-        for (size_t i = 0; i < state->monitorRects.size(); i++) {
+        // Check active monitors for drag (reverse order to prioritize topmost drawn monitor)
+        for (int i = (int)state->monitorRects.size() - 1; i >= 0; i--) {
             auto& mr = state->monitorRects[i];
             if (!mr.isActive) continue;
 
@@ -598,7 +598,7 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             int mh = (int)(mr.height * state->scale);
 
             if (mx >= tl.x && mx <= tl.x + mw && my >= tl.y && my <= tl.y + mh) {
-                state->dragIndex = (int)i;
+                state->dragIndex = i;
                 state->dragOffsetX = mx - tl.x;
                 state->dragOffsetY = my - tl.y;
                 SetCapture(hwnd);
@@ -613,8 +613,8 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         int mx = (int)(short)LOWORD(lParam);
         int my = (int)(short)HIWORD(lParam);
 
-        // Check all monitors (active and inactive) in same coordinate space
-        for (size_t i = 0; i < state->monitorRects.size(); i++) {
+        // Check all monitors (active and inactive) in reverse order to prioritize topmost
+        for (int i = (int)state->monitorRects.size() - 1; i >= 0; i--) {
             auto& mr = state->monitorRects[i];
 
             POINT tl = DisplayToUI(*state, mr.x, mr.y);

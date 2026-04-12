@@ -221,9 +221,9 @@ TEST(ensure_primary_shift_needed) {
     EnsurePrimaryDisplay(monitors);
     // First monitor with y=0 should have x shifted to 0
     ASSERT_EQ(monitors[0].x, 0);
-    ASSERT_EQ(monitors[1].x, (100 - 3840 < 0) ? 0 : 100 - 3840);
-    // Second monitor should also shift by same amount, clamped to 0
-    ASSERT_EQ(monitors[1].x, 0);
+    // Second monitor should shift by same amount, preserving relative position
+    // (negative coords are allowed for non-primary monitors in Windows)
+    ASSERT_EQ(monitors[1].x, 100 - 3840);
 }
 
 TEST(ensure_primary_with_negative_x) {

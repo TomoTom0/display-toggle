@@ -41,19 +41,19 @@ void SnapGaps(std::vector<MonitorPos>& monitors, int threshold) {
             for (size_t j = 0; j < monitors.size(); j++) {
                 if (i == j || monitors[j].width == 0) continue;
                 // Snap i's top to j's bottom
-                if (abs(monitors[i].y - (monitors[j].y + monitors[j].height)) <= threshold) {
+                if (std::abs(monitors[i].y - (monitors[j].y + monitors[j].height)) <= threshold) {
                     monitors[i].y = monitors[j].y + monitors[j].height;
                 }
                 // Snap i's bottom to j's top
-                if (abs((monitors[i].y + monitors[i].height) - monitors[j].y) <= threshold) {
+                if (std::abs((monitors[i].y + monitors[i].height) - monitors[j].y) <= threshold) {
                     monitors[i].y = monitors[j].y - monitors[i].height;
                 }
                 // Snap i's left to j's right
-                if (abs(monitors[i].x - (monitors[j].x + monitors[j].width)) <= threshold) {
+                if (std::abs(monitors[i].x - (monitors[j].x + monitors[j].width)) <= threshold) {
                     monitors[i].x = monitors[j].x + monitors[j].width;
                 }
                 // Snap i's right to j's left
-                if (abs((monitors[i].x + monitors[i].width) - monitors[j].x) <= threshold) {
+                if (std::abs((monitors[i].x + monitors[i].width) - monitors[j].x) <= threshold) {
                     monitors[i].x = monitors[j].x - monitors[i].width;
                 }
             }
@@ -76,7 +76,6 @@ void EnsurePrimaryDisplay(std::vector<MonitorPos>& monitors) {
                 if (shift > 0) {
                     for (auto& s : monitors) {
                         s.x -= shift;
-                        if (s.x < 0) s.x = 0;
                     }
                 }
                 break;
