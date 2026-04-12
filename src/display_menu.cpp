@@ -6,6 +6,7 @@
 #include <algorithm>
 #include "display_toggle_core.h"
 #include "history.h"
+#include "coord_util.h"
 
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Comctl32.lib")
@@ -26,12 +27,18 @@
 #define IDM_EDIT_OVERWRITE    2011
 #define IDM_EDIT_SAVE_NEW     2012
 #define IDM_EDIT_LOAD_IGNORE  2013
+#define IDM_EDIT_LAYOUT       2014
 #define IDM_EDIT_COPY         2005
 #define IDM_EDIT_RENAME       2006
 #define IDM_EDIT_DELETE       2007
 #define IDM_ADV_GENERATE      2008
 #define IDM_ADV_OPEN_BIN      2009
 #define IDM_ADV_HISTORY       2010
+
+// Editor IDs
+#define IDC_EDITOR_APPLY      5001
+#define IDC_EDITOR_SAVE       5002
+#define IDC_EDITOR_CANCEL     5003
 
 // Dialog IDs
 #define IDC_EDIT_NAME         3001
@@ -135,6 +142,612 @@ static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h)
 }
 
 // --- Status bar ---
+
+// --- Editor ---
+
+// Forward declarations for functions used by EditorWndProc
+static void SetStatus(const std::wstring& text);
+static void RefreshPresent();
+static void RefreshProfileList();
+static void SelectProfile(const std::wstring& name);
+
+struct EditorState {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    std::vector<std::wstring> names;
+    std::wstring profileName;
+
+    // per-monitor display rects
+    struct MonitorRect {
+        LONG x, y, width, height;
+        bool isActive;
+    };
+    std::vector<MonitorRect> monitorRects;
+
+    // display coord bounds (active monitors only)
+    LONG minX = 0, minY = 0;
+    LONG totalW = 0, totalH = 0;
+
+    // scale info (updated during drawing)
+    double scale = 1.0;
+    int offsetX = 0, offsetY = 0;
+
+    // drag state
+    int dragIndex = -1;
+    int dragOffsetX = 0;
+    int dragOffsetY = 0;
+};
+
+static void CalcEditorBounds(EditorState& state) {
+    auto oldRects = state.monitorRects;
+    state.monitorRects.clear();
+
+    // First pass: populate rects from paths/modes
+    for (size_t i = 0; i < state.paths.size(); i++) {
+        EditorState::MonitorRect mr = {};
+        mr.isActive = (state.paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+
+        // Try source mode for position and resolution
+        if (state.paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+            state.paths[i].sourceInfo.modeInfoIdx < state.modes.size()) {
+            auto& mode = state.modes[state.paths[i].sourceInfo.modeInfoIdx];
+            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                mr.x = mode.sourceMode.position.x;
+                mr.y = mode.sourceMode.position.y;
+                mr.width = mode.sourceMode.width;
+                mr.height = mode.sourceMode.height;
+            }
+        }
+
+        // For inactive without source mode, get resolution from target mode
+        if (!mr.isActive && (mr.width == 0 || mr.height == 0)) {
+            if (state.paths[i].targetInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                state.paths[i].targetInfo.modeInfoIdx < state.modes.size()) {
+                auto& mode = state.modes[state.paths[i].targetInfo.modeInfoIdx];
+                if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                    mr.width = mode.targetMode.targetVideoSignalInfo.activeSize.cx;
+                    mr.height = mode.targetMode.targetVideoSignalInfo.activeSize.cy;
+                }
+            }
+            if (mr.width == 0 || mr.height == 0) {
+                mr.width = 1920;
+                mr.height = 1080;
+            }
+        }
+
+        // Restore position from old rect for inactive monitors without source mode
+        if (!mr.isActive && i < oldRects.size() && oldRects[i].width > 0) {
+            bool hasSourceMode =
+                state.paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                state.paths[i].sourceInfo.modeInfoIdx < state.modes.size();
+            if (!hasSourceMode) {
+                mr.x = oldRects[i].x;
+                mr.y = oldRects[i].y;
+            }
+        }
+
+        state.monitorRects.push_back(mr);
+    }
+
+    // Calculate active-only bounds for placing unpositioned inactive monitors
+    LONG activeMinX = 0, activeMinY = 0, activeMaxX = 0, activeMaxY = 0;
+    bool hasActive = false;
+    for (size_t i = 0; i < state.monitorRects.size(); i++) {
+        auto& mr = state.monitorRects[i];
+        if (mr.isActive && mr.width > 0 && mr.height > 0) {
+            hasActive = true;
+            if (mr.x < activeMinX) activeMinX = mr.x;
+            if (mr.y < activeMinY) activeMinY = mr.y;
+            if (mr.x + mr.width > activeMaxX) activeMaxX = mr.x + mr.width;
+            if (mr.y + mr.height > activeMaxY) activeMaxY = mr.y + mr.height;
+        }
+    }
+
+    // Place inactive monitors without a position below active group
+    if (hasActive) {
+        LONG inactiveY = activeMaxY + 100;
+        LONG inactiveX = activeMinX;
+        for (size_t i = 0; i < state.monitorRects.size(); i++) {
+            auto& mr = state.monitorRects[i];
+            if (mr.isActive) continue;
+            if (mr.x == 0 && mr.y == 0 && i >= oldRects.size()) {
+                mr.x = inactiveX;
+                mr.y = inactiveY;
+                inactiveX += mr.width + 50;
+            }
+        }
+    }
+
+    // Calculate overall bounds (all monitors)
+    state.minX = 0; state.minY = 0;
+    LONG maxX = 0, maxY = 0;
+    for (size_t i = 0; i < state.monitorRects.size(); i++) {
+        auto& mr = state.monitorRects[i];
+        if (mr.width > 0 && mr.height > 0) {
+            if (mr.x < state.minX) state.minX = mr.x;
+            if (mr.y < state.minY) state.minY = mr.y;
+            if (mr.x + mr.width > maxX) maxX = mr.x + mr.width;
+            if (mr.y + mr.height > maxY) maxY = mr.y + mr.height;
+        }
+    }
+    state.totalW = maxX - state.minX;
+    state.totalH = maxY - state.minY;
+}
+
+static POINT DisplayToUI(const EditorState& state, LONG dx, LONG dy) {
+    return CoordDisplayToUI(state.scale, state.offsetX, state.offsetY, state.minX, state.minY, dx, dy);
+}
+
+static POINT UIToDisplay(const EditorState& state, int ux, int uy) {
+    return CoordUIToDisplay(state.scale, state.offsetX, state.offsetY, state.minX, state.minY, ux, uy);
+}
+
+static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+
+    FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+
+    if (state.monitorRects.empty()) {
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_hFont);
+        RECT textRc = rc;
+        DrawTextW(hdc, L"No display information", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    int pad = 20;
+    int drawW = rc.right - pad * 2;
+    int drawH = rc.bottom - pad * 2 - 60; // reserve space for buttons + hint
+
+    // Calculate scale from active monitors only
+    if (state.totalW > 0 && state.totalH > 0) {
+        double scaleX = (double)drawW / state.totalW;
+        double scaleY = (double)drawH / state.totalH;
+        state.scale = (scaleX < scaleY) ? scaleX : scaleY;
+    } else {
+        state.scale = 1.0;
+    }
+
+    state.offsetX = pad + (int)((drawW - state.totalW * state.scale) / 2);
+    state.offsetY = pad + (int)((drawH - state.totalH * state.scale) / 2);
+
+    // Draw inactive monitors first (behind active)
+    for (size_t i = 0; i < state.monitorRects.size(); i++) {
+        auto& mr = state.monitorRects[i];
+        if (mr.isActive) continue;
+
+        POINT tl = DisplayToUI(state, mr.x, mr.y);
+        int mw = (int)(mr.width * state.scale);
+        int mh = (int)(mr.height * state.scale);
+
+        HBRUSH hMonitorBg = CreateSolidBrush(RGB(220, 220, 220));
+        HPEN hMonitorBorder = CreatePen(PS_DASH, 1, RGB(150, 150, 150));
+
+        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
+        HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
+        Rectangle(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_hFont);
+
+        std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
+        RECT nameRc = textRc;
+        nameRc.bottom = nameRc.top + (mh / 2);
+        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        std::wstring res = std::to_wstring(mr.width) + L"x" + std::to_wstring(mr.height);
+        RECT resRc = textRc;
+        resRc.top = resRc.top + (mh / 2);
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, hOldP);
+        SelectObject(hdc, hOldB);
+        DeleteObject(hMonitorBorder);
+        DeleteObject(hMonitorBg);
+    }
+
+    // Draw active monitors on top
+    for (size_t i = 0; i < state.monitorRects.size(); i++) {
+        auto& mr = state.monitorRects[i];
+        if (!mr.isActive) continue;
+
+        POINT tl = DisplayToUI(state, mr.x, mr.y);
+        int mw = (int)(mr.width * state.scale);
+        int mh = (int)(mr.height * state.scale);
+
+        bool isDragged = (state.dragIndex == (int)i);
+        COLORREF bgColor = isDragged ? RGB(255, 230, 180) : RGB(200, 220, 255);
+        COLORREF borderColor = isDragged ? RGB(220, 150, 50) : RGB(80, 120, 200);
+        int borderWidth = isDragged ? 3 : 2;
+
+        HBRUSH hMonitorBg = CreateSolidBrush(bgColor);
+        HPEN hMonitorBorder = CreatePen(PS_SOLID, borderWidth, borderColor);
+
+        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
+        HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
+        Rectangle(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh);
+
+        SetBkMode(hdc, TRANSPARENT);
+        SelectObject(hdc, g_hFont);
+
+        std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
+        RECT nameRc = textRc;
+        nameRc.bottom = nameRc.top + (mh / 2);
+        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        std::wstring res = std::to_wstring(mr.width) + L"x" + std::to_wstring(mr.height);
+        RECT resRc = textRc;
+        resRc.top = resRc.top + (mh / 2);
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, hOldP);
+        SelectObject(hdc, hOldB);
+        DeleteObject(hMonitorBorder);
+        DeleteObject(hMonitorBg);
+    }
+
+    // Draw hint text
+    SetBkMode(hdc, TRANSPARENT);
+    SelectObject(hdc, g_hFont);
+    std::wstring hint = L"Double-click a display to toggle on/off";
+    RECT hintRc = { pad, rc.bottom - 55, rc.right - pad, rc.bottom - 40 };
+    DrawTextW(hdc, hint.c_str(), -1, &hintRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void SnapMonitor(EditorState& state, int movedIndex) {
+    const int SNAP_THRESHOLD = 10; // UI pixels
+    auto& mr = state.monitorRects[movedIndex];
+
+    POINT movedTL = DisplayToUI(state, mr.x, mr.y);
+    POINT movedBR = DisplayToUI(state, mr.x + mr.width, mr.y + mr.height);
+
+    LONG bestDx = 0, bestDy = 0;
+    int bestDist = SNAP_THRESHOLD + 1;
+
+    for (size_t i = 0; i < state.monitorRects.size(); i++) {
+        if ((int)i == movedIndex) continue;
+        auto& other = state.monitorRects[i];
+        if (!other.isActive) continue;
+
+        POINT otherTL = DisplayToUI(state, other.x, other.y);
+        POINT otherBR = DisplayToUI(state, other.x + other.width, other.y + other.height);
+
+        // Check vertical edges (snap moved's left/right to other's left/right)
+        struct EdgePair { int moved; int other; };
+        EdgePair hEdges[] = {
+            { movedTL.x, otherTL.x }, { movedTL.x, otherBR.x },
+            { movedBR.x, otherTL.x }, { movedBR.x, otherBR.x }
+        };
+        for (auto& ep : hEdges) {
+            int dist = abs(ep.moved + bestDx - ep.other);
+            if (dist <= SNAP_THRESHOLD && dist < bestDist) {
+                bestDx = ep.other - ep.moved;
+                bestDist = dist;
+            }
+        }
+
+        // Check horizontal edges (snap moved's top/bottom to other's top/bottom)
+        EdgePair vEdges[] = {
+            { movedTL.y, otherTL.y }, { movedTL.y, otherBR.y },
+            { movedBR.y, otherTL.y }, { movedBR.y, otherBR.y }
+        };
+        for (auto& ep : vEdges) {
+            int dist = abs(ep.moved + bestDy - ep.other);
+            if (dist <= SNAP_THRESHOLD && dist < bestDist) {
+                bestDy = ep.other - ep.moved;
+                bestDist = dist;
+            }
+        }
+    }
+
+    if (bestDx != 0 || bestDy != 0) {
+        POINT delta = UIToDisplay(state, movedTL.x + bestDx, movedTL.y + bestDy);
+        mr.x = delta.x;
+        mr.y = delta.y;
+    }
+}
+
+static void SaveEditorPositionsToModes(EditorState& state) {
+    for (size_t i = 0; i < state.paths.size(); i++) {
+        if (i >= state.monitorRects.size()) break;
+
+        // Update position for monitors with valid source mode
+        if (state.paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+            state.paths[i].sourceInfo.modeInfoIdx < state.modes.size()) {
+            auto& mode = state.modes[state.paths[i].sourceInfo.modeInfoIdx];
+            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                mode.sourceMode.position.x = state.monitorRects[i].x;
+                mode.sourceMode.position.y = state.monitorRects[i].y;
+            }
+        }
+    }
+}
+
+static void ToggleDisplay(EditorState& state, int index) {
+    if (index < 0 || index >= (int)state.paths.size()) return;
+    auto& path = state.paths[index];
+    auto& mr = state.monitorRects[index];
+
+    if (mr.isActive) {
+        // Count active monitors - must keep at least 1
+        int activeCount = 0;
+        for (auto& m : state.monitorRects) {
+            if (m.isActive) activeCount++;
+        }
+        if (activeCount <= 1) return;
+
+        // Disable
+        path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+        // Keep sourceInfo.modeInfoIdx to preserve position in editor
+        mr.isActive = false;
+    } else {
+        // Enable: find position to the right of rightmost active monitor
+        LONG maxX = 0;
+        for (auto& m : state.monitorRects) {
+            if (m.isActive && m.x + m.width > maxX) {
+                maxX = m.x + m.width;
+            }
+        }
+        mr.x = maxX;
+        mr.y = 0;
+        mr.isActive = true;
+
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+
+        // Create/update source mode for this path
+        // Find existing source mode or add new one
+        UINT32 sourceIdx = path.sourceInfo.modeInfoIdx;
+        if (sourceIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sourceIdx >= state.modes.size()) {
+            // Add a new source mode
+            DISPLAYCONFIG_MODE_INFO newMode = {};
+            newMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            newMode.adapterId = path.sourceInfo.adapterId;
+            newMode.id = path.sourceInfo.id;
+            newMode.sourceMode.width = (UINT32)mr.width;
+            newMode.sourceMode.height = (UINT32)mr.height;
+            newMode.sourceMode.position.x = mr.x;
+            newMode.sourceMode.position.y = mr.y;
+
+            sourceIdx = (UINT32)state.modes.size();
+            state.modes.push_back(newMode);
+            path.sourceInfo.modeInfoIdx = sourceIdx;
+        } else {
+            auto& mode = state.modes[sourceIdx];
+            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                mode.sourceMode.position.x = mr.x;
+                mode.sourceMode.position.y = mr.y;
+                mode.sourceMode.width = (UINT32)mr.width;
+                mode.sourceMode.height = (UINT32)mr.height;
+            }
+        }
+    }
+
+    // Recalculate bounds
+    CalcEditorBounds(state);
+}
+
+static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    EditorState* state = (EditorState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
+        EditorState* es = (EditorState*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)es);
+
+        CalcEditorBounds(*es);
+
+        // Create buttons
+        CreateBtn(hwnd, L"Apply", IDC_EDITOR_APPLY, 0, 0, 80, 28);
+        CreateBtn(hwnd, L"Save", IDC_EDITOR_SAVE, 0, 0, 80, 28);
+        CreateBtn(hwnd, L"Cancel", IDC_EDITOR_CANCEL, 0, 0, 80, 28);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMinTrackSize.x = 400;
+        mmi->ptMinTrackSize.y = 300;
+        return 0;
+    }
+    case WM_SIZE: {
+        int W = LOWORD(lParam);
+        int H = HIWORD(lParam);
+        if (W <= 0 || H <= 0) return 0;
+
+        int btnW = 80;
+        int btnH = 28;
+        int gap = 8;
+        int totalBtnW = btnW * 3 + gap * 2;
+        int startX = (W - totalBtnW) / 2;
+        int btnY = H - 38;
+
+        MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_APPLY), startX, btnY, btnW, btnH, TRUE);
+        MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_SAVE), startX + btnW + gap, btnY, btnW, btnH, TRUE);
+        MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_CANCEL), startX + (btnW + gap) * 2, btnY, btnW, btnH, TRUE);
+
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        DrawEditorLayout(hwnd, hdc, *state);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        if (!state) break;
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+
+        // Don't start drag on button area
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        if (my > rc.bottom - 60) return 0;
+
+        // Check active monitors for drag (reverse order to prioritize topmost drawn monitor)
+        for (int i = (int)state->monitorRects.size() - 1; i >= 0; i--) {
+            auto& mr = state->monitorRects[i];
+            if (!mr.isActive) continue;
+
+            POINT tl = DisplayToUI(*state, mr.x, mr.y);
+            int mw = (int)(mr.width * state->scale);
+            int mh = (int)(mr.height * state->scale);
+
+            if (mx >= tl.x && mx <= tl.x + mw && my >= tl.y && my <= tl.y + mh) {
+                state->dragIndex = i;
+                state->dragOffsetX = mx - tl.x;
+                state->dragOffsetY = my - tl.y;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, NULL, TRUE);
+                break;
+            }
+        }
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        if (!state) break;
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+
+        // Check all monitors (active and inactive) in reverse order to prioritize topmost
+        for (int i = (int)state->monitorRects.size() - 1; i >= 0; i--) {
+            auto& mr = state->monitorRects[i];
+
+            POINT tl = DisplayToUI(*state, mr.x, mr.y);
+            int mw = (int)(mr.width * state->scale);
+            int mh = (int)(mr.height * state->scale);
+
+            if (mx >= tl.x && mx <= tl.x + mw && my >= tl.y && my <= tl.y + mh) {
+                ToggleDisplay(*state, (int)i);
+                InvalidateRect(hwnd, NULL, TRUE);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!state || state->dragIndex < 0) break;
+        int mx = (int)(short)LOWORD(lParam);
+        int my = (int)(short)HIWORD(lParam);
+
+        int targetUIX = mx - state->dragOffsetX;
+        int targetUIY = my - state->dragOffsetY;
+        POINT newDispPos = UIToDisplay(*state, targetUIX, targetUIY);
+
+        state->monitorRects[state->dragIndex].x = newDispPos.x;
+        state->monitorRects[state->dragIndex].y = newDispPos.y;
+
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!state || state->dragIndex < 0) break;
+
+        SnapMonitor(*state, state->dragIndex);
+
+        state->dragIndex = -1;
+        ReleaseCapture();
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_EDITOR_APPLY: {
+            if (!state) break;
+            SaveEditorPositionsToModes(*state);
+
+            // SetDisplayConfig requires INVALID modeInfoIdx for inactive paths
+            // Save originals and restore after call
+            std::vector<UINT32> origSourceIdx;
+            for (auto& p : state->paths) {
+                origSourceIdx.push_back(p.sourceInfo.modeInfoIdx);
+                if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) {
+                    p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                }
+            }
+
+            LONG result = SetDisplayConfig(
+                static_cast<UINT32>(state->paths.size()), state->paths.data(),
+                static_cast<UINT32>(state->modes.size()), state->modes.data(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_SAVE_TO_DATABASE
+            );
+
+            // Restore original modeInfoIdx values
+            for (size_t i = 0; i < state->paths.size(); i++) {
+                state->paths[i].sourceInfo.modeInfoIdx = origSourceIdx[i];
+            }
+
+            if (result == ERROR_SUCCESS) {
+                SetStatus(L"Applied layout to display");
+                RefreshPresent();
+                RefreshProfileList();
+            } else {
+                std::wstring msg = L"Apply failed. Error: " + std::to_wstring(result);
+                MessageBoxW(hwnd, msg.c_str(), L"Error", MB_OK);
+            }
+            return 0;
+        }
+        case IDC_EDITOR_SAVE: {
+            if (!state) break;
+            SaveEditorPositionsToModes(*state);
+
+            // History snapshot before overwrite
+            std::vector<unsigned char> data;
+            if (ReadProfileBinary(state->profileName, data)) {
+                HistorySaveSnapshot(state->profileName, HistoryAction::Overwrite, data);
+            }
+
+            // SetDisplayConfig requires INVALID modeInfoIdx for inactive paths
+            std::vector<UINT32> origSourceIdx;
+            for (auto& p : state->paths) {
+                origSourceIdx.push_back(p.sourceInfo.modeInfoIdx);
+                if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) {
+                    p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                }
+            }
+
+            int r = SaveModifiedProfile(state->profileName, state->paths, state->modes, state->names);
+
+            // Restore original modeInfoIdx values
+            for (size_t i = 0; i < state->paths.size(); i++) {
+                state->paths[i].sourceInfo.modeInfoIdx = origSourceIdx[i];
+            }
+            if (r == 0) {
+                SetStatus(L"Saved layout: " + state->profileName);
+                RefreshProfileList();
+                if (!g_selectedProfile.empty() && g_selectedProfile == state->profileName) {
+                    SelectProfile(state->profileName);
+                }
+                EnableWindow(g_hMainWnd, TRUE);
+                DestroyWindow(hwnd);
+            } else {
+                MessageBoxW(hwnd, L"Save failed.", L"Error", MB_OK);
+            }
+            return 0;
+        }
+        case IDC_EDITOR_CANCEL: {
+            EnableWindow(g_hMainWnd, TRUE);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        }
+        break;
+    case WM_DESTROY: {
+        delete state;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        EnableWindow(g_hMainWnd, TRUE);
+        SetForegroundWindow(g_hMainWnd);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- Status bar (original) ---
 
 static void SetStatus(const std::wstring& text) {
     g_statusText = text;
@@ -902,10 +1515,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDC_BTN_LOAD: {
             if (g_isPresentSelected || g_selectedProfile.empty()) return 0;
             int r = LoadProfile(g_selectedProfile);
-            SetStatus(r == 0 ? L"Loaded: " + g_selectedProfile : L"Load failed");
             if (r == 0) {
+                SetStatus(L"Loaded: " + g_selectedProfile);
                 RefreshPresent();
                 RefreshProfileList();
+            } else {
+                MessageBoxW(hwnd, (L"Load failed (error " + std::to_wstring(r) + L")").c_str(),
+                            L"Error", MB_OK);
             }
             return 0;
         }
@@ -916,6 +1532,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetWindowRect(g_hBtnEdit, &rc);
             POINT pt = { rc.left, rc.bottom };
             HMENU hPopup = CreatePopupMenu();
+            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_LAYOUT, L"Edit Layout");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_OVERWRITE, L"Overwrite Layout");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_COPY, L"Copy...");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_RENAME, L"Rename...");
@@ -934,6 +1551,60 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SelectPresent();
             }
             SetStatus(L"Refreshed current display info");
+            return 0;
+        }
+        // --- Edit: Edit Layout ---
+        case IDM_EDIT_LAYOUT: {
+            if (g_isPresentSelected || g_selectedProfile.empty()) {
+                MessageBoxW(hwnd, L"Select a profile first.", L"Error", MB_OK);
+                return 0;
+            }
+
+            // Query ALL paths (active + inactive) from current display config
+            UINT32 pathCount, modeCount;
+            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
+                MessageBoxW(hwnd, L"Failed to query display config.", L"Error", MB_OK);
+                return 0;
+            }
+
+            EditorState* es = new EditorState();
+            es->paths.resize(pathCount);
+            es->modes.resize(modeCount);
+            es->profileName = g_selectedProfile;
+
+            if (QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, es->paths.data(),
+                                   &modeCount, es->modes.data(), nullptr) != ERROR_SUCCESS) {
+                MessageBoxW(hwnd, L"Failed to query display config.", L"Error", MB_OK);
+                delete es;
+                return 0;
+            }
+            es->paths.resize(pathCount);
+            es->modes.resize(modeCount);
+
+            // Get friendly names for all paths
+            for (auto& p : es->paths) {
+                DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
+                targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                targetName.header.size = sizeof(targetName);
+                targetName.header.adapterId = p.targetInfo.adapterId;
+                targetName.header.id = p.targetInfo.id;
+
+                std::wstring fn = L"Unknown";
+                if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
+                    fn = targetName.monitorFriendlyDeviceName;
+                }
+                es->names.push_back(fn);
+            }
+
+            EnableWindow(g_hMainWnd, FALSE);
+
+            std::wstring title = L"Edit Layout - " + g_selectedProfile;
+            HWND hEditor = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_Editor",
+                title.c_str(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+                CW_USEDEFAULT, CW_USEDEFAULT, 600, 500,
+                g_hMainWnd, NULL, g_hInst, es);
+            ShowWindow(hEditor, SW_SHOW);
             return 0;
         }
         // --- Edit: Overwrite Layout (from menu) ---
@@ -1159,6 +1830,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcLayout.lpszClassName = L"DisplayMenuLayout";
     wcLayout.hbrBackground = (HBRUSH)(COLOR_WINDOW);
     RegisterClassExW(&wcLayout);
+
+    // Editor window class
+    WNDCLASSEXW wcEditor = {};
+    wcEditor.cbSize = sizeof(wcEditor);
+    wcEditor.style = CS_DBLCLKS;
+    wcEditor.lpfnWndProc = EditorWndProc;
+    wcEditor.hInstance = hInstance;
+    wcEditor.lpszClassName = L"DisplayMenuClass_Editor";
+    wcEditor.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    RegisterClassExW(&wcEditor);
 
     HWND hwnd = CreateWindowExW(
         0, L"DisplayMenuClass", L"Display Toggle",

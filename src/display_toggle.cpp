@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <shellapi.h>
 #include "display_toggle_core.h"
+#include "coord_util.h"
 
 #pragma comment(lib, "User32.lib")
 
@@ -24,7 +25,7 @@ std::wstring GetDataDir() {
 }
 
 std::wstring GetProfilePath(const std::wstring& name) {
-    if (name.find(L'\\') != std::wstring::npos || name.find(L'/') != std::wstring::npos) {
+    if (HasPathSeparator(name)) {
         return name;
     }
     return GetDataDir() + L"profiles\\" + name + L".bin";
@@ -314,27 +315,142 @@ int LoadProfile(const std::wstring& name) {
     std::wstring filepath = GetProfilePath(name);
     std::vector<DISPLAYCONFIG_PATH_INFO> savedPaths;
     std::vector<DISPLAYCONFIG_MODE_INFO> savedModes;
+    std::vector<std::wstring> savedNames;
 
-    if (!LoadSavedState(savedPaths, savedModes, filepath)) {
+    if (!LoadSavedState(savedPaths, savedModes, filepath, &savedNames)) {
         std::wcout << L"Profile '" << name << L"' not found." << std::endl;
-        return 1;
+        return -1;
     }
 
     std::wcout << L"Loading profile '" << name << L"' (" << savedPaths.size() << L" paths, " << savedModes.size() << L" modes)..." << std::endl;
 
+    // Get current display configuration (all paths including inactive)
+    UINT32 curPathCount, curModeCount;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &curPathCount, &curModeCount) != ERROR_SUCCESS) {
+        return -2;
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> curPaths(curPathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> curModes(curModeCount);
+
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &curPathCount, curPaths.data(),
+                           &curModeCount, curModes.data(), nullptr) != ERROR_SUCCESS) {
+        return -3;
+    }
+    curPaths.resize(curPathCount);
+    curModes.resize(curModeCount);
+
+    // Build saved display info from profile
+    struct SavedDisplay {
+        std::wstring name;
+        LONG x, y, width, height;
+        bool matched = false;
+    };
+    std::vector<SavedDisplay> saved;
+
+    for (size_t i = 0; i < savedPaths.size(); i++) {
+        SavedDisplay sd = {};
+        sd.name = (i < savedNames.size()) ? savedNames[i] : L"Unknown";
+        if (savedPaths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+            savedPaths[i].sourceInfo.modeInfoIdx < savedModes.size()) {
+            auto& mode = savedModes[savedPaths[i].sourceInfo.modeInfoIdx];
+            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                sd.x = mode.sourceMode.position.x;
+                sd.y = mode.sourceMode.position.y;
+                sd.width = mode.sourceMode.width;
+                sd.height = mode.sourceMode.height;
+            }
+        }
+        saved.push_back(sd);
+    }
+
+    // Convert to MonitorPos for coord_util operations
+    std::vector<MonitorPos> positions;
+    for (auto& sd : saved) {
+        positions.push_back({sd.x, sd.y, sd.width, sd.height});
+    }
+
+    // Normalize saved positions: min -> (0,0)
+    NormalizePositions(positions);
+
+    // Close small gaps between monitors (threshold: 50px)
+    SnapGaps(positions);
+
+    // Re-normalize after snapping
+    NormalizePositions(positions);
+
+    // Ensure at least one monitor starts at (0,0)
+    EnsurePrimaryDisplay(positions);
+
+    // Write back positions to saved
+    for (size_t i = 0; i < saved.size() && i < positions.size(); i++) {
+        saved[i].x = positions[i].x;
+        saved[i].y = positions[i].y;
+    }
+
+    // Apply positions to current paths by matching friendly names
+    // Handles both active and inactive paths - inactive paths get activated
+    for (UINT32 i = 0; i < curPathCount; i++) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
+        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        targetName.header.size = sizeof(targetName);
+        targetName.header.adapterId = curPaths[i].targetInfo.adapterId;
+        targetName.header.id = curPaths[i].targetInfo.id;
+
+        std::wstring fn = L"Unknown";
+        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
+            fn = targetName.monitorFriendlyDeviceName;
+        }
+
+        for (auto& sd : saved) {
+            if (sd.matched) continue;
+            if (sd.name != fn) continue;
+            if (sd.width == 0) continue;
+
+            // Activate the path
+            curPaths[i].flags |= DISPLAYCONFIG_PATH_ACTIVE;
+
+            // Update or create source mode with saved position
+            UINT32 sourceIdx = curPaths[i].sourceInfo.modeInfoIdx;
+            if (sourceIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sourceIdx >= curModeCount) {
+                // Create new source mode for this path
+                DISPLAYCONFIG_MODE_INFO newMode = {};
+                newMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+                newMode.adapterId = curPaths[i].sourceInfo.adapterId;
+                newMode.id = curPaths[i].sourceInfo.id;
+                newMode.sourceMode.width = (UINT32)sd.width;
+                newMode.sourceMode.height = (UINT32)sd.height;
+                newMode.sourceMode.position.x = sd.x;
+                newMode.sourceMode.position.y = sd.y;
+
+                sourceIdx = (UINT32)curModes.size();
+                curModes.push_back(newMode);
+                curModeCount = (UINT32)curModes.size();
+                curPaths[i].sourceInfo.modeInfoIdx = sourceIdx;
+            } else {
+                auto& mode = curModes[sourceIdx];
+                if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                    mode.sourceMode.position.x = sd.x;
+                    mode.sourceMode.position.y = sd.y;
+                }
+            }
+            sd.matched = true;
+            break;
+        }
+    }
+
     LONG result = SetDisplayConfig(
-        static_cast<UINT32>(savedPaths.size()), savedPaths.data(),
-        static_cast<UINT32>(savedModes.size()), savedModes.data(),
-        SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY
+        curPathCount, curPaths.data(),
+        curModeCount, curModes.data(),
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_SAVE_TO_DATABASE
     );
 
     if (result == ERROR_SUCCESS) {
         std::wcout << L"Done." << std::endl;
         return 0;
-    } else {
-        std::wcout << L"Failed. Error: " << result << std::endl;
-        return 1;
     }
+    std::wcout << L"Failed. Error: " << result << std::endl;
+    return result;
 }
 
 int GenerateLaunchers() {
@@ -372,7 +488,7 @@ int GenerateLaunchers() {
         std::wstring name = filename.substr(0, filename.size() - 4);
 
         // "_"で始まるプロファイルはスキップ
-        if (name.empty() || name[0] == L'_') continue;
+        if (!IsValidProfileName(name)) continue;
 
         // プロファイル名をワイド文字リテラル用に16進エスケープ
         std::ostringstream nameHexEsc;
@@ -596,6 +712,17 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
     }
 
     return result;
+}
+
+int SaveModifiedProfile(const std::wstring& name,
+                        const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                        const std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+                        const std::vector<std::wstring>& names) {
+    std::wstring filepath = GetProfilePath(name);
+    if (SaveCurrentState(paths, modes, filepath, names)) {
+        return 0;
+    }
+    return 1;
 }
 
 bool ProfileExists(const std::wstring& name) {

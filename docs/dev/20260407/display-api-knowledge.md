@@ -97,3 +97,40 @@ SetDisplayConfig(
 
 - [SetDisplayConfig function (winuser.h)](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdisplayconfig)
 - [QueryDisplayConfig function (winuser.h)](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig)
+
+---
+
+## LoadProfile error 87 の解決（2026-04-13）
+
+**信頼度**: 高（実機検証済み）
+
+### 問題
+
+保存したプロファイルを`SetDisplayConfig(SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY)`で復元するとERROR_INVALID_PARAMETER (87)が発生。
+
+### 原因
+
+1. **セッション固有のID**: 保存したpathsの`adapterId`はセッションごとに変わるため、別セッションでそのまま`SetDisplayConfig`に渡すと無効
+2. **座標の隙間**: プロファイルによってはモニター間に小さな隙間（例: Y=-14で14pxのズレ）があり、Windowsがプライマリモニターを特定できない
+3. **プライマリモニター不在**: T字型レイアウトなどで(0,0)をカバーするモニターが存在しない場合、SetDisplayConfigが拒否される
+
+### 解決策
+
+プロファイルのpaths/modesを直接SetDisplayConfigに渡すのではなく、現在のディスプレイ構成と照合して適用:
+
+1. **Friendly name照合**: 保存プロファイルからfriendly nameと位置を読み取り、`QDC_ONLY_ACTIVE_PATHS`で取得した現在のpathsに適用
+2. **座標正規化**: モニター群の最小X,Yを0にオフセット
+3. **ギャップスナップ**: 隙間が50px以下のモニター辺を自動的に密着
+4. **プライマリ保証**: Y=0のモニターが存在しない場合、最上位モニターのXを0にシフト
+
+### SetDisplayConfigの注意点
+
+- inactive pathの`sourceInfo.modeInfoIdx`は`DISPLAYCONFIG_PATH_MODE_IDX_INVALID`にする必要がある
+- `QDC_ALL_PATHS`で取得した全pathをそのまま渡すと、1モニターが複数pathに現れるため重複修正が必要
+- `SDC_SAVE_TO_DATABASE`フラグを追加すると設定が永続化される
+
+### Display Position Editorの実装知見
+
+- **QDC_ALL_PATHS**: active+inactiveの全pathを取得。inactive pathは`sourceInfo.modeInfoIdx`がINVALID
+- **Enable/Disable**: `DISPLAYCONFIG_PATH_ACTIVE`フラグの切替で制御。disable時はmodeInfoIdxをINVALIDにする必要があるが、エディタ内では位置保持のためINVALIDにしない設計
+- **座標変換**: `DisplayToUI`/`UIToDisplay`でディスプレイ座標とUI座標を相互変換。スケール・オフセットは描画時に計算
