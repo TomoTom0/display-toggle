@@ -94,3 +94,25 @@ bool HasPathSeparator(const std::wstring& path) {
     return path.find(L'\\') != std::wstring::npos ||
            path.find(L'/') != std::wstring::npos;
 }
+
+int CountAvailableDisplays(const std::vector<DisplayId>& profileDisplays,
+                           const std::vector<DisplayId>& currentDisplays) {
+    int count = 0;
+    for (auto& pd : profileDisplays) {
+        for (auto& cd : currentDisplays) {
+            if (cd.friendlyName != pd.friendlyName) continue;
+            if (cd.width > 0 && cd.height > 0 &&
+                (cd.width != pd.width || cd.height != pd.height)) continue;
+            count++;
+            break;
+        }
+    }
+    return count;
+}
+
+bool IsProfileLoadable(const std::vector<DisplayId>& profileDisplays,
+                       const std::vector<DisplayId>& currentDisplays) {
+    if (profileDisplays.empty()) return false;
+    return CountAvailableDisplays(profileDisplays, currentDisplays)
+           == (int)profileDisplays.size();
+}

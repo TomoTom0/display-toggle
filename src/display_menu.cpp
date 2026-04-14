@@ -4,6 +4,8 @@
 #include <vector>
 #include <fstream>
 #include <algorithm>
+#include <map>
+#include <cstdint>
 #include "display_toggle_core.h"
 #include "history.h"
 #include "coord_util.h"
@@ -243,18 +245,16 @@ static void CalcEditorBounds(EditorState& state) {
         }
     }
 
-    // Place inactive monitors without a position below active group
+    // Place all inactive monitors below active group
     if (hasActive) {
         LONG inactiveY = activeMaxY + 100;
         LONG inactiveX = activeMinX;
         for (size_t i = 0; i < state.monitorRects.size(); i++) {
             auto& mr = state.monitorRects[i];
             if (mr.isActive) continue;
-            if (mr.x == 0 && mr.y == 0 && i >= oldRects.size()) {
-                mr.x = inactiveX;
-                mr.y = inactiveY;
-                inactiveX += mr.width + 50;
-            }
+            mr.x = inactiveX;
+            mr.y = inactiveY;
+            inactiveX += mr.width + 50;
         }
     }
 
@@ -358,9 +358,22 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         int mh = (int)(mr.height * state.scale);
 
         bool isDragged = (state.dragIndex == (int)i);
-        COLORREF bgColor = isDragged ? RGB(255, 230, 180) : RGB(200, 220, 255);
-        COLORREF borderColor = isDragged ? RGB(220, 150, 50) : RGB(80, 120, 200);
-        int borderWidth = isDragged ? 3 : 2;
+        bool isPrimary = (mr.x == 0 && mr.y == 0);
+        COLORREF bgColor, borderColor;
+        int borderWidth;
+        if (isDragged) {
+            bgColor = RGB(255, 230, 180);
+            borderColor = RGB(220, 150, 50);
+            borderWidth = 3;
+        } else if (isPrimary) {
+            bgColor = RGB(180, 230, 200);
+            borderColor = RGB(50, 150, 100);
+            borderWidth = 2;
+        } else {
+            bgColor = RGB(200, 220, 255);
+            borderColor = RGB(80, 120, 200);
+            borderWidth = 2;
+        }
 
         HBRUSH hMonitorBg = CreateSolidBrush(bgColor);
         HPEN hMonitorBorder = CreatePen(PS_SOLID, borderWidth, borderColor);
@@ -373,6 +386,7 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         SelectObject(hdc, g_hFont);
 
         std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        if (isPrimary) name += L" (main)";
         RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         RECT nameRc = textRc;
         nameRc.bottom = nameRc.top + (mh / 2);
@@ -756,23 +770,22 @@ static void SetStatus(const std::wstring& text) {
 
 // --- Loadability check ---
 
-static int CountAvailableDisplays(const std::vector<DisplayInfo>& profileDisplays) {
-    int count = 0;
-    for (auto& pd : profileDisplays) {
-        for (auto& cd : g_presentDisplays) {
-            if (cd.friendlyName == pd.friendlyName &&
-                cd.width == pd.width && cd.height == pd.height) {
-                count++;
-                break;
-            }
-        }
+static std::vector<DisplayId> ToDisplayIds(const std::vector<DisplayInfo>& infos) {
+    std::vector<DisplayId> ids;
+    for (auto& di : infos) {
+        DisplayId id;
+        id.friendlyName = di.friendlyName;
+        id.x = di.x;
+        id.y = di.y;
+        id.width = di.width;
+        id.height = di.height;
+        ids.push_back(id);
     }
-    return count;
+    return ids;
 }
 
 static bool IsProfileLoadable(const std::vector<DisplayInfo>& profileDisplays) {
-    if (profileDisplays.size() != g_presentDisplays.size()) return false;
-    return CountAvailableDisplays(profileDisplays) == (int)profileDisplays.size();
+    return ::IsProfileLoadable(ToDisplayIds(profileDisplays), ToDisplayIds(g_presentDisplays));
 }
 
 // --- Present / Profile list ---
@@ -799,7 +812,7 @@ static void RefreshProfileList() {
     auto profiles = GetProfileList();
     for (auto& p : profiles) {
         auto displays = GetProfileDisplayList(p.name);
-        int available = CountAvailableDisplays(displays);
+        int available = CountAvailableDisplays(ToDisplayIds(displays), ToDisplayIds(g_presentDisplays));
         std::wstring entry = p.name + L"  (" + std::to_wstring(available) + L"/" + std::to_wstring(p.displayCount) + L")";
         int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)entry.c_str());
         SendMessageW(g_hProfileList, LB_SETITEMDATA, idx, (LPARAM)new std::wstring(p.name));
@@ -1560,40 +1573,66 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
 
-            // Query ALL paths (active + inactive) from current display config
-            UINT32 pathCount, modeCount;
-            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
-                MessageBoxW(hwnd, L"Failed to query display config.", L"Error", MB_OK);
-                return 0;
-            }
-
+            // Load saved profile data instead of current display config
+            std::wstring profilePath = GetProfilePath(g_selectedProfile);
             EditorState* es = new EditorState();
-            es->paths.resize(pathCount);
-            es->modes.resize(modeCount);
             es->profileName = g_selectedProfile;
 
-            if (QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, es->paths.data(),
-                                   &modeCount, es->modes.data(), nullptr) != ERROR_SUCCESS) {
-                MessageBoxW(hwnd, L"Failed to query display config.", L"Error", MB_OK);
+            if (!LoadSavedState(es->paths, es->modes, profilePath, &es->names)) {
+                MessageBoxW(hwnd, L"Failed to load profile.", L"Error", MB_OK);
                 delete es;
                 return 0;
             }
-            es->paths.resize(pathCount);
-            es->modes.resize(modeCount);
 
-            // Get friendly names for all paths
-            for (auto& p : es->paths) {
-                DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-                targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-                targetName.header.size = sizeof(targetName);
-                targetName.header.adapterId = p.targetInfo.adapterId;
-                targetName.header.id = p.targetInfo.id;
+            // Filter: remove phantom paths for disconnected ports, deduplicate by target
+            {
+                // Map: target key (adapterId + targetId) -> best path index
+                std::map<TargetKey, size_t> targetMap;
 
-                std::wstring fn = L"Unknown";
-                if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-                    fn = targetName.monitorFriendlyDeviceName;
+                for (size_t i = 0; i < es->paths.size(); i++) {
+                    auto& path = es->paths[i];
+                    bool isActive = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                    bool hasRealMonitor = !es->names[i].empty() && es->names[i] != L"Unknown";
+
+                    // Skip phantom/unconnected targets
+                    if (!isActive && !hasRealMonitor) continue;
+
+                    TargetKey key;
+                    key.adapter = ((int64_t)path.targetInfo.adapterId.HighPart << 32)
+                                  | (uint32_t)path.targetInfo.adapterId.LowPart;
+                    key.id = path.targetInfo.id;
+
+                    auto it = targetMap.find(key);
+                    if (it == targetMap.end()) {
+                        targetMap[key] = i;
+                    } else {
+                        // Prefer active path over inactive
+                        size_t prevIdx = it->second;
+                        bool prevActive = (es->paths[prevIdx].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                        if (isActive && !prevActive) {
+                            targetMap[key] = i;
+                        } else if (isActive == prevActive) {
+                            // Same status: prefer path with valid source mode (has position data)
+                            bool prevHasSource = es->paths[prevIdx].sourceInfo.modeInfoIdx
+                                                 != DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                            bool curHasSource = path.sourceInfo.modeInfoIdx
+                                                != DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                            if (curHasSource && !prevHasSource) {
+                                targetMap[key] = i;
+                            }
+                        }
+                    }
                 }
-                es->names.push_back(fn);
+
+                // Rebuild paths and names from deduplicated map
+                std::vector<DISPLAYCONFIG_PATH_INFO> filteredPaths;
+                std::vector<std::wstring> filteredNames;
+                for (auto& [k, idx] : targetMap) {
+                    filteredPaths.push_back(es->paths[idx]);
+                    filteredNames.push_back(es->names[idx]);
+                }
+                es->paths = std::move(filteredPaths);
+                es->names = std::move(filteredNames);
             }
 
             EnableWindow(g_hMainWnd, FALSE);

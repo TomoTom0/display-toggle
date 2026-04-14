@@ -3,8 +3,25 @@
 #include <windows.h>
 #include <vector>
 #include <string>
+#include <cstdint>
+#include <map>
+
+// Key for identifying a display target by adapter + target ID
+struct TargetKey {
+    int64_t adapter;
+    UINT32 id;
+    bool operator<(const TargetKey& o) const {
+        return adapter < o.adapter || (adapter == o.adapter && id < o.id);
+    }
+};
 
 struct MonitorPos {
+    LONG x = 0, y = 0;
+    LONG width = 0, height = 0;
+};
+
+struct DisplayId {
+    std::wstring friendlyName;
     LONG x = 0, y = 0;
     LONG width = 0, height = 0;
 };
@@ -31,3 +48,12 @@ bool IsValidProfileName(const std::wstring& name);
 
 // Check if a path string contains directory separators
 bool HasPathSeparator(const std::wstring& path);
+
+// Count how many profile displays are available in current displays
+// A display is counted if: names match, and (resolution matches or current resolution is unknown)
+int CountAvailableDisplays(const std::vector<DisplayId>& profileDisplays,
+                           const std::vector<DisplayId>& currentDisplays);
+
+// Check if a profile can be loaded (all its displays are available)
+bool IsProfileLoadable(const std::vector<DisplayId>& profileDisplays,
+                       const std::vector<DisplayId>& currentDisplays);
