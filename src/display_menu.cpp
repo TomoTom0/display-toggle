@@ -1587,14 +1587,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // Filter: remove phantom paths for disconnected ports, deduplicate by target
             {
                 // Map: target key (adapterId + targetId) -> best path index
-                struct TargetKey {
-                    int64_t adapter;
-                    UINT32 id;
-                    bool operator<(const TargetKey& o) const {
-                        return adapter < o.adapter || (adapter == o.adapter && id < o.id);
-                    }
-                };
-
                 std::map<TargetKey, size_t> targetMap;
 
                 for (size_t i = 0; i < es->paths.size(); i++) {

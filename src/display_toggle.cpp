@@ -355,13 +355,6 @@ int LoadProfile(const std::wstring& name) {
 
     // Get friendly names and build target -> current path map (deduplicated)
     std::vector<std::wstring> curNames(curPathCount);
-    struct TargetKey {
-        int64_t adapter;
-        UINT32 id;
-        bool operator<(const TargetKey& o) const {
-            return adapter < o.adapter || (adapter == o.adapter && id < o.id);
-        }
-    };
     std::map<TargetKey, UINT32> bestPathForTarget;
 
     for (UINT32 i = 0; i < curPathCount; i++) {
@@ -826,13 +819,6 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
     modes.resize(modeCount);
 
     // Get friendly names and filter phantom paths, deduplicate by target
-    struct TargetKey {
-        int64_t adapter;
-        UINT32 id;
-        bool operator<(const TargetKey& o) const {
-            return adapter < o.adapter || (adapter == o.adapter && id < o.id);
-        }
-    };
     std::map<TargetKey, UINT32> targetMap;
     std::vector<std::wstring> names(pathCount);
 

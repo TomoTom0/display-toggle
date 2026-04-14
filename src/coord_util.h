@@ -3,6 +3,17 @@
 #include <windows.h>
 #include <vector>
 #include <string>
+#include <cstdint>
+#include <map>
+
+// Key for identifying a display target by adapter + target ID
+struct TargetKey {
+    int64_t adapter;
+    UINT32 id;
+    bool operator<(const TargetKey& o) const {
+        return adapter < o.adapter || (adapter == o.adapter && id < o.id);
+    }
+};
 
 struct MonitorPos {
     LONG x = 0, y = 0;
