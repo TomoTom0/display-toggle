@@ -6,6 +6,9 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
+#include <map>
+#include <set>
+#include <cstdint>
 #include <shellapi.h>
 #include "display_toggle_core.h"
 #include "coord_util.h"
@@ -210,7 +213,19 @@ int ListProfiles() {
         std::vector<DISPLAYCONFIG_MODE_INFO> modes;
 
         if (LoadSavedState(paths, modes, filepath)) {
-            std::wcout << L"  " << name << L" (" << paths.size() << L" displays)" << std::endl;
+            size_t activeCount = 0;
+            for (auto& p : paths) {
+                if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+                if (p.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                    p.sourceInfo.modeInfoIdx < modes.size()) {
+                    auto& mode = modes[p.sourceInfo.modeInfoIdx];
+                    if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                        mode.sourceMode.width > 0) {
+                        activeCount++;
+                    }
+                }
+            }
+            std::wcout << L"  " << name << L" (" << activeCount << L" displays)" << std::endl;
         }
     } while (FindNextFileW(hFind, &findData));
 
@@ -324,15 +339,13 @@ int LoadProfile(const std::wstring& name) {
 
     std::wcout << L"Loading profile '" << name << L"' (" << savedPaths.size() << L" paths, " << savedModes.size() << L" modes)..." << std::endl;
 
-    // Get current display configuration (all paths including inactive)
+    // Get current display configuration to find current adapter IDs
     UINT32 curPathCount, curModeCount;
     if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &curPathCount, &curModeCount) != ERROR_SUCCESS) {
         return -2;
     }
-
     std::vector<DISPLAYCONFIG_PATH_INFO> curPaths(curPathCount);
     std::vector<DISPLAYCONFIG_MODE_INFO> curModes(curModeCount);
-
     if (QueryDisplayConfig(QDC_ALL_PATHS, &curPathCount, curPaths.data(),
                            &curModeCount, curModes.data(), nullptr) != ERROR_SUCCESS) {
         return -3;
@@ -340,14 +353,61 @@ int LoadProfile(const std::wstring& name) {
     curPaths.resize(curPathCount);
     curModes.resize(curModeCount);
 
-    // Build saved display info from profile
+    // Get friendly names and build target -> current path map (deduplicated)
+    std::vector<std::wstring> curNames(curPathCount);
+    struct TargetKey {
+        int64_t adapter;
+        UINT32 id;
+        bool operator<(const TargetKey& o) const {
+            return adapter < o.adapter || (adapter == o.adapter && id < o.id);
+        }
+    };
+    std::map<TargetKey, UINT32> bestPathForTarget;
+
+    for (UINT32 i = 0; i < curPathCount; i++) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
+        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        targetName.header.size = sizeof(targetName);
+        targetName.header.adapterId = curPaths[i].targetInfo.adapterId;
+        targetName.header.id = curPaths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
+            curNames[i] = targetName.monitorFriendlyDeviceName;
+        }
+
+        bool isActive = (curPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+        bool hasRealMonitor = !curNames[i].empty() && curNames[i] != L"Unknown";
+        if (!isActive && !hasRealMonitor) continue;
+
+        TargetKey key;
+        key.adapter = ((int64_t)curPaths[i].targetInfo.adapterId.HighPart << 32)
+                      | (uint32_t)curPaths[i].targetInfo.adapterId.LowPart;
+        key.id = curPaths[i].targetInfo.id;
+
+        auto it = bestPathForTarget.find(key);
+        if (it == bestPathForTarget.end()) {
+            bestPathForTarget[key] = i;
+        } else {
+            UINT32 prevIdx = it->second;
+            bool prevActive = (curPaths[prevIdx].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            if (isActive && !prevActive) {
+                bestPathForTarget[key] = i;
+            }
+        }
+    }
+
+    // Build name -> current target key map
+    std::map<std::wstring, TargetKey> nameToTarget;
+    for (auto& [key, idx] : bestPathForTarget) {
+        nameToTarget[curNames[idx]] = key;
+    }
+
+    // Build position list from profile source modes
     struct SavedDisplay {
         std::wstring name;
         LONG x, y, width, height;
         bool matched = false;
     };
     std::vector<SavedDisplay> saved;
-
     for (size_t i = 0; i < savedPaths.size(); i++) {
         SavedDisplay sd = {};
         sd.name = (i < savedNames.size()) ? savedNames[i] : L"Unknown";
@@ -364,85 +424,171 @@ int LoadProfile(const std::wstring& name) {
         saved.push_back(sd);
     }
 
-    // Convert to MonitorPos for coord_util operations
+    // Normalize positions
     std::vector<MonitorPos> positions;
     for (auto& sd : saved) {
         positions.push_back({sd.x, sd.y, sd.width, sd.height});
     }
-
-    // Normalize saved positions: min -> (0,0)
     NormalizePositions(positions);
-
-    // Close small gaps between monitors (threshold: 50px)
     SnapGaps(positions);
-
-    // Re-normalize after snapping
     NormalizePositions(positions);
-
-    // Ensure at least one monitor starts at (0,0)
     EnsurePrimaryDisplay(positions);
-
-    // Write back positions to saved
     for (size_t i = 0; i < saved.size() && i < positions.size(); i++) {
         saved[i].x = positions[i].x;
         saved[i].y = positions[i].y;
     }
 
-    // Apply positions to current paths by matching friendly names
-    // Handles both active and inactive paths - inactive paths get activated
-    for (UINT32 i = 0; i < curPathCount; i++) {
-        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        targetName.header.size = sizeof(targetName);
-        targetName.header.adapterId = curPaths[i].targetInfo.adapterId;
-        targetName.header.id = curPaths[i].targetInfo.id;
-
-        std::wstring fn = L"Unknown";
-        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-            fn = targetName.monitorFriendlyDeviceName;
-        }
-
-        for (auto& sd : saved) {
-            if (sd.matched) continue;
-            if (sd.name != fn) continue;
-            if (sd.width == 0) continue;
-
-            // Activate the path
-            curPaths[i].flags |= DISPLAYCONFIG_PATH_ACTIVE;
-
-            // Update or create source mode with saved position
-            UINT32 sourceIdx = curPaths[i].sourceInfo.modeInfoIdx;
-            if (sourceIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sourceIdx >= curModeCount) {
-                // Create new source mode for this path
-                DISPLAYCONFIG_MODE_INFO newMode = {};
-                newMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-                newMode.adapterId = curPaths[i].sourceInfo.adapterId;
-                newMode.id = curPaths[i].sourceInfo.id;
-                newMode.sourceMode.width = (UINT32)sd.width;
-                newMode.sourceMode.height = (UINT32)sd.height;
-                newMode.sourceMode.position.x = sd.x;
-                newMode.sourceMode.position.y = sd.y;
-
-                sourceIdx = (UINT32)curModes.size();
-                curModes.push_back(newMode);
-                curModeCount = (UINT32)curModes.size();
-                curPaths[i].sourceInfo.modeInfoIdx = sourceIdx;
-            } else {
-                auto& mode = curModes[sourceIdx];
-                if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
-                    mode.sourceMode.position.x = sd.x;
-                    mode.sourceMode.position.y = sd.y;
-                }
-            }
-            sd.matched = true;
-            break;
+    // Build source ID → GDI device name map for the adapter
+    LUID adapterId = curPaths[bestPathForTarget.begin()->second].sourceInfo.adapterId;
+    std::map<UINT32, std::wstring> sourceIdToGdiName;
+    for (UINT32 srcId = 0; srcId < 20; srcId++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName = {};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = adapterId;
+        srcName.header.id = srcId;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS) {
+            sourceIdToGdiName[srcId] = srcName.viewGdiDeviceName;
         }
     }
 
+    // Build GDI device name → monitor friendly name map using EnumDisplayDevices
+    std::map<std::wstring, std::wstring> gdiNameToMonitorName;
+    {
+        DISPLAY_DEVICEW dd = {};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
+            DISPLAY_DEVICEW mon = {};
+            mon.cb = sizeof(mon);
+            if (EnumDisplayDevicesW(dd.DeviceName, 0, &mon, 0)) {
+                gdiNameToMonitorName[dd.DeviceName] = mon.DeviceString;
+            }
+            // But we need CCD friendly name, not GDI mon.DeviceString
+            // Instead, find which CCD target maps to this GDI source
+            dd.cb = sizeof(dd);
+        }
+    }
+
+    // Find the correct source ID for each target by matching GDI source names
+    // For active paths, we already know the source ID from current config
+    // For inactive paths, find the source ID whose GDI name is not used by any active path
+    // and which corresponds to a connected monitor
+
+    // Collect source IDs used by currently active paths
+    std::set<UINT32> usedSourceIds;
+    for (auto& [key, idx] : bestPathForTarget) {
+        if (curPaths[idx].flags & DISPLAYCONFIG_PATH_ACTIVE) {
+            usedSourceIds.insert(curPaths[idx].sourceInfo.id);
+        }
+    }
+
+    // Build target → correct source ID map
+    // For active targets: use current source ID
+    // For inactive targets: find phantom path with unused source ID
+    std::map<TargetKey, UINT32> targetToSourceId;
+    for (auto& [key, idx] : bestPathForTarget) {
+        if (curPaths[idx].flags & DISPLAYCONFIG_PATH_ACTIVE) {
+            targetToSourceId[key] = curPaths[idx].sourceInfo.id;
+        }
+    }
+
+    // For inactive targets, scan ALL paths to find phantom paths with unused source IDs
+    for (UINT32 i = 0; i < curPathCount; i++) {
+        if (curPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) continue;
+        if (curNames[i].empty() || curNames[i] == L"Unknown") continue;
+
+        TargetKey key;
+        key.adapter = ((int64_t)curPaths[i].targetInfo.adapterId.HighPart << 32)
+                      | (uint32_t)curPaths[i].targetInfo.adapterId.LowPart;
+        key.id = curPaths[i].targetInfo.id;
+
+        // Skip if this target already has a source ID assigned
+        if (targetToSourceId.find(key) != targetToSourceId.end()) continue;
+
+        UINT32 srcId = curPaths[i].sourceInfo.id;
+
+        // Check if this source ID is valid and not used by an active path
+        if (sourceIdToGdiName.find(srcId) != sourceIdToGdiName.end() &&
+            usedSourceIds.find(srcId) == usedSourceIds.end()) {
+            targetToSourceId[key] = srcId;
+        }
+    }
+
+    // Build output paths and modes using current adapter IDs
+    std::vector<DISPLAYCONFIG_PATH_INFO> outPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> outModes;
+
+    for (size_t si = 0; si < saved.size(); si++) {
+        auto& sd = saved[si];
+        if (sd.width == 0) continue;
+
+        // Find current path by friendly name
+        auto nameIt = nameToTarget.find(sd.name);
+        if (nameIt == nameToTarget.end()) continue;
+
+        TargetKey tgtKey = nameIt->second;
+        auto pathIt = bestPathForTarget.find(tgtKey);
+        if (pathIt == bestPathForTarget.end()) continue;
+
+        UINT32 curIdx = pathIt->second;
+
+        // Determine correct source ID for this target
+        UINT32 sourceId = curPaths[curIdx].sourceInfo.id;
+        auto srcIdIt = targetToSourceId.find(tgtKey);
+        if (srcIdIt != targetToSourceId.end()) {
+            sourceId = srcIdIt->second;
+        }
+
+        // Use current path as base (has correct adapter IDs)
+        DISPLAYCONFIG_PATH_INFO path = curPaths[curIdx];
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        path.sourceInfo.id = sourceId;
+
+        // Create source mode from profile with current adapter IDs
+        DISPLAYCONFIG_MODE_INFO srcMode = {};
+        srcMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        srcMode.adapterId = path.sourceInfo.adapterId;
+        srcMode.id = sourceId;
+        srcMode.sourceMode.width = (UINT32)sd.width;
+        srcMode.sourceMode.height = (UINT32)sd.height;
+        srcMode.sourceMode.position.x = sd.x;
+        srcMode.sourceMode.position.y = sd.y;
+
+        UINT32 srcModeIdx = (UINT32)outModes.size();
+        outModes.push_back(srcMode);
+
+        // Get target mode from profile, remap adapter ID
+        UINT32 tgtModeIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        if (si < savedPaths.size()) {
+            UINT32 savedTgtIdx = savedPaths[si].targetInfo.modeInfoIdx;
+            if (savedTgtIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && savedTgtIdx < savedModes.size()) {
+                DISPLAYCONFIG_MODE_INFO tgtMode = savedModes[savedTgtIdx];
+                tgtMode.adapterId = path.targetInfo.adapterId;
+                tgtModeIdx = (UINT32)outModes.size();
+                outModes.push_back(tgtMode);
+            }
+        }
+
+        // Fallback: use current path's target mode
+        if (tgtModeIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
+            UINT32 curTgtIdx = curPaths[curIdx].targetInfo.modeInfoIdx;
+            if (curTgtIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && curTgtIdx < curModeCount) {
+                DISPLAYCONFIG_MODE_INFO tgtMode = curModes[curTgtIdx];
+                tgtMode.adapterId = path.targetInfo.adapterId;
+                tgtModeIdx = (UINT32)outModes.size();
+                outModes.push_back(tgtMode);
+            }
+        }
+
+        path.sourceInfo.modeInfoIdx = srcModeIdx;
+        path.targetInfo.modeInfoIdx = tgtModeIdx;
+        outPaths.push_back(path);
+    }
+
     LONG result = SetDisplayConfig(
-        curPathCount, curPaths.data(),
-        curModeCount, curModes.data(),
-        SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_SAVE_TO_DATABASE
+        (UINT32)outPaths.size(), outPaths.data(),
+        (UINT32)outModes.size(), outModes.data(),
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_APPLY | SDC_SAVE_TO_DATABASE
     );
 
     if (result == ERROR_SUCCESS) {
@@ -628,7 +774,20 @@ std::vector<ProfileInfo> GetProfileList() {
         std::vector<DISPLAYCONFIG_MODE_INFO> modes;
 
         if (LoadSavedState(paths, modes, filepath)) {
-            result.push_back({name, paths.size()});
+            // Count only active paths with valid source modes
+            size_t realCount = 0;
+            for (auto& p : paths) {
+                if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+                if (p.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                    p.sourceInfo.modeInfoIdx < modes.size()) {
+                    auto& mode = modes[p.sourceInfo.modeInfoIdx];
+                    if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                        mode.sourceMode.width > 0) {
+                        realCount++;
+                    }
+                }
+            }
+            result.push_back({name, realCount});
         }
     } while (FindNextFileW(hFind, &findData));
 
@@ -646,20 +805,22 @@ std::vector<DisplayInfo> GetProfileDisplayList(const std::wstring& name) {
     if (!LoadSavedState(paths, modes, filepath, &names)) return result;
 
     for (size_t i = 0; i < paths.size(); i++) {
+        if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
         DisplayInfo info = {};
         info.friendlyName = (i < names.size()) ? names[i] : L"Unknown";
 
         if (paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
             paths[i].sourceInfo.modeInfoIdx < modes.size()) {
             auto& mode = modes[paths[i].sourceInfo.modeInfoIdx];
-            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                mode.sourceMode.width > 0) {
                 info.x = mode.sourceMode.position.x;
                 info.y = mode.sourceMode.position.y;
                 info.width = mode.sourceMode.width;
                 info.height = mode.sourceMode.height;
+                result.push_back(info);
             }
         }
-        result.push_back(info);
     }
     return result;
 }
@@ -680,11 +841,18 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
     paths.resize(pathCount);
     modes.resize(modeCount);
 
+    // Get friendly names and filter phantom paths, deduplicate by target
+    struct TargetKey {
+        int64_t adapter;
+        UINT32 id;
+        bool operator<(const TargetKey& o) const {
+            return adapter < o.adapter || (adapter == o.adapter && id < o.id);
+        }
+    };
+    std::map<TargetKey, UINT32> targetMap;
+    std::vector<std::wstring> names(pathCount);
+
     for (UINT32 i = 0; i < pathCount; i++) {
-        if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
-
-        DisplayInfo info = {};
-
         DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
         targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         targetName.header.size = sizeof(targetName);
@@ -692,19 +860,83 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
         targetName.header.id = paths[i].targetInfo.id;
 
         if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-            info.friendlyName = targetName.monitorFriendlyDeviceName;
-        } else {
-            info.friendlyName = L"Unknown";
+            names[i] = targetName.monitorFriendlyDeviceName;
         }
 
-        if (paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
-            paths[i].sourceInfo.modeInfoIdx < modeCount) {
-            auto& mode = modes[paths[i].sourceInfo.modeInfoIdx];
+        bool isActive = (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+        bool hasRealMonitor = !names[i].empty() && names[i] != L"Unknown";
+        if (!isActive && !hasRealMonitor) continue;
+
+        TargetKey key;
+        key.adapter = ((int64_t)paths[i].targetInfo.adapterId.HighPart << 32)
+                      | (uint32_t)paths[i].targetInfo.adapterId.LowPart;
+        key.id = paths[i].targetInfo.id;
+
+        auto it = targetMap.find(key);
+        if (it == targetMap.end()) {
+            targetMap[key] = i;
+        } else {
+            UINT32 prevIdx = it->second;
+            bool prevActive = (paths[prevIdx].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            if (isActive && !prevActive) {
+                targetMap[key] = i;
+            } else if (isActive == prevActive) {
+                bool prevHasSource = paths[prevIdx].sourceInfo.modeInfoIdx
+                                     != DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                bool curHasSource = paths[i].sourceInfo.modeInfoIdx
+                                    != DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                if (curHasSource && !prevHasSource) {
+                    targetMap[key] = i;
+                }
+            }
+        }
+    }
+
+    for (auto& [key, pathIdx] : targetMap) {
+        DisplayInfo info = {};
+        info.friendlyName = names[pathIdx];
+        bool isActive = (paths[pathIdx].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+
+        // For active monitors, use CCD source mode for position and resolution
+        if (isActive &&
+            paths[pathIdx].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+            paths[pathIdx].sourceInfo.modeInfoIdx < modeCount) {
+            auto& mode = modes[paths[pathIdx].sourceInfo.modeInfoIdx];
             if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
                 info.x = mode.sourceMode.position.x;
                 info.y = mode.sourceMode.position.y;
                 info.width = mode.sourceMode.width;
                 info.height = mode.sourceMode.height;
+            }
+        }
+
+        // Fallback: CCD target mode for resolution
+        if (info.width == 0 && info.height == 0) {
+            if (paths[pathIdx].targetInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                paths[pathIdx].targetInfo.modeInfoIdx < modeCount) {
+                auto& mode = modes[paths[pathIdx].targetInfo.modeInfoIdx];
+                if (mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                    info.width = mode.targetMode.targetVideoSignalInfo.activeSize.cx;
+                    info.height = mode.targetMode.targetVideoSignalInfo.activeSize.cy;
+                }
+            }
+        }
+
+        // Final resort: query preferred (native) mode from driver
+        if (info.width == 0 && info.height == 0) {
+            struct {
+                DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+                UINT32 width;
+                UINT32 height;
+                DISPLAYCONFIG_VIDEO_SIGNAL_INFO targetVideoSignalInfo;
+            } preferredMode = {};
+            preferredMode.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)8; // GET_TARGET_PREFERRED_MODE
+            preferredMode.header.size = sizeof(preferredMode);
+            preferredMode.header.adapterId = paths[pathIdx].targetInfo.adapterId;
+            preferredMode.header.id = paths[pathIdx].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&preferredMode.header) == ERROR_SUCCESS) {
+                info.width = preferredMode.width;
+                info.height = preferredMode.height;
             }
         }
 

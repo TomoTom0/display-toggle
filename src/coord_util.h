@@ -9,6 +9,12 @@ struct MonitorPos {
     LONG width = 0, height = 0;
 };
 
+struct DisplayId {
+    std::wstring friendlyName;
+    LONG x = 0, y = 0;
+    LONG width = 0, height = 0;
+};
+
 // Coordinate transformation: display coords -> UI coords
 POINT CoordDisplayToUI(double scale, int offsetX, int offsetY,
                        LONG minX, LONG minY, LONG dx, LONG dy);
@@ -31,3 +37,12 @@ bool IsValidProfileName(const std::wstring& name);
 
 // Check if a path string contains directory separators
 bool HasPathSeparator(const std::wstring& path);
+
+// Count how many profile displays are available in current displays
+// A display is counted if: names match, and (resolution matches or current resolution is unknown)
+int CountAvailableDisplays(const std::vector<DisplayId>& profileDisplays,
+                           const std::vector<DisplayId>& currentDisplays);
+
+// Check if a profile can be loaded (all its displays are available)
+bool IsProfileLoadable(const std::vector<DisplayId>& profileDisplays,
+                       const std::vector<DisplayId>& currentDisplays);

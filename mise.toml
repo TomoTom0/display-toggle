@@ -35,5 +35,5 @@ description = "Generate launcher exe for each profile in bin/individual/"
 run = "cmd.exe /c 'dist/display_toggle.exe generate'"
 
 [tasks.test]
-description = "Build and run unit tests"
-run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe'"
+description = "Build and run all unit tests"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe && g++ -o tmp/test_profile_match.exe tests/test_profile_match.cpp src/coord_util.cpp && tmp\\test_profile_match.exe'"
