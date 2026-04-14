@@ -15,6 +15,10 @@
 
 #pragma comment(lib, "User32.lib")
 
+// Not defined in some SDK versions
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE =
+    (DISPLAYCONFIG_DEVICE_INFO_TYPE)8;
+
 std::wstring GetDataDir() {
     static std::wstring dataDir;
     if (dataDir.empty()) {
@@ -439,6 +443,7 @@ int LoadProfile(const std::wstring& name) {
     }
 
     // Build source ID → GDI device name map for the adapter
+    if (bestPathForTarget.empty()) return -4;
     LUID adapterId = curPaths[bestPathForTarget.begin()->second].sourceInfo.adapterId;
     std::map<UINT32, std::wstring> sourceIdToGdiName;
     for (UINT32 srcId = 0; srcId < 20; srcId++) {
@@ -449,23 +454,6 @@ int LoadProfile(const std::wstring& name) {
         srcName.header.id = srcId;
         if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS) {
             sourceIdToGdiName[srcId] = srcName.viewGdiDeviceName;
-        }
-    }
-
-    // Build GDI device name → monitor friendly name map using EnumDisplayDevices
-    std::map<std::wstring, std::wstring> gdiNameToMonitorName;
-    {
-        DISPLAY_DEVICEW dd = {};
-        dd.cb = sizeof(dd);
-        for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
-            DISPLAY_DEVICEW mon = {};
-            mon.cb = sizeof(mon);
-            if (EnumDisplayDevicesW(dd.DeviceName, 0, &mon, 0)) {
-                gdiNameToMonitorName[dd.DeviceName] = mon.DeviceString;
-            }
-            // But we need CCD friendly name, not GDI mon.DeviceString
-            // Instead, find which CCD target maps to this GDI source
-            dd.cb = sizeof(dd);
         }
     }
 
@@ -930,7 +918,7 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
                 UINT32 height;
                 DISPLAYCONFIG_VIDEO_SIGNAL_INFO targetVideoSignalInfo;
             } preferredMode = {};
-            preferredMode.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)8; // GET_TARGET_PREFERRED_MODE
+            preferredMode.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
             preferredMode.header.size = sizeof(preferredMode);
             preferredMode.header.adapterId = paths[pathIdx].targetInfo.adapterId;
             preferredMode.header.id = paths[pathIdx].targetInfo.id;
