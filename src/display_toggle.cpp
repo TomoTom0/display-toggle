@@ -15,10 +15,6 @@
 
 #pragma comment(lib, "User32.lib")
 
-// Not defined in some SDK versions
-constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE =
-    (DISPLAYCONFIG_DEVICE_INFO_TYPE)8;
-
 std::wstring GetDataDir() {
     static std::wstring dataDir;
     if (dataDir.empty()) {
@@ -918,7 +914,8 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
                 UINT32 height;
                 DISPLAYCONFIG_VIDEO_SIGNAL_INFO targetVideoSignalInfo;
             } preferredMode = {};
-            preferredMode.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+            // Undocumented: type 8 retrieves preferred (native) resolution when standard modes are unavailable
+            preferredMode.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)8;
             preferredMode.header.size = sizeof(preferredMode);
             preferredMode.header.adapterId = paths[pathIdx].targetInfo.adapterId;
             preferredMode.header.id = paths[pathIdx].targetInfo.id;
