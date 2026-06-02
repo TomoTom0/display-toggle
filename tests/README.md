@@ -14,6 +14,8 @@ Windows APIを必要としないロジックのテスト。`mise run test`で実
 |---|---|
 | `tests/test_coord_util.cpp` | 座標変換、位置正規化、ギャップスナップ、プロファイル名検証 |
 | `tests/test_profile_match.cpp` | プロファイル表示の可用性判定、非アクティブディスプレイの解像度スキップ |
+| `tests/test_theme.cpp` | テーマカラー取得（ライト/ダーク）、設定変更検知、ブラシキャッシュ |
+| `tests/test_dpi.cpp` | DPIスケーリング計算、DpiUpdateのwParamパース |
 
 ### 手動検証
 
@@ -32,3 +34,7 @@ Windows APIを必要としないロジックのテスト。`mise run test`で実
 - パス生成ロジックを変更した場合
 - `CountAvailableDisplays`/`IsProfileLoadable`の判定ロジックを変更した場合
 - `coord_util`の関数仕様を変更した場合
+- `ThemeColors`のカラーパレットを変更した場合
+- `ThemeGetColors`/`ThemeHandleSettingChange`のロジックを変更した場合
+- `Dpi()`のスケーリング計算を変更した場合
+- `DpiUpdate`のwParamパースを変更した場合

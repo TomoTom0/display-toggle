@@ -9,9 +9,14 @@
 #include "display_toggle_core.h"
 #include "history.h"
 #include "coord_util.h"
+#include "dpi.h"
+#include "theme.h"
 
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Comctl32.lib")
+
+// --- Resource ID ---
+#define IDI_APP 101
 
 // --- Control IDs ---
 #define IDC_LIST_PROFILES     1001
@@ -68,6 +73,8 @@ static HWND g_hLblLayout;
 static HWND g_hLblDetails;
 static HFONT g_hFont;
 static HFONT g_hFontBold;
+static HICON g_hIconApp;
+static HICON g_hIconSm;
 static std::wstring g_statusText = L"Ready";
 static std::vector<DisplayInfo> g_currentDisplays;
 static std::vector<DisplayInfo> g_presentDisplays;
@@ -77,12 +84,8 @@ static bool g_isPresentSelected = true;
 // --- Font helpers ---
 
 static void CreateFonts() {
-    g_hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
-    g_hFontBold = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+    g_hFont = DpiCreateFont(14, FW_NORMAL);
+    g_hFontBold = DpiCreateFont(14, FW_BOLD);
 }
 
 static void SetFont(HWND hwnd) {
@@ -91,6 +94,21 @@ static void SetFont(HWND hwnd) {
 
 static void SetFontBold(HWND hwnd) {
     SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+}
+
+// Re-apply font to all known child controls of main window
+static void ReapplyFonts() {
+    if (g_hProfileList) SendMessageW(g_hProfileList, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hDetailsText) SendMessageW(g_hDetailsText, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hEditProfileName) SendMessageW(g_hEditProfileName, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnSave) SendMessageW(g_hBtnSave, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnLoad) SendMessageW(g_hBtnLoad, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnEdit) SendMessageW(g_hBtnEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnRefresh) SendMessageW(g_hBtnRefresh, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hLblProfiles) SendMessageW(g_hLblProfiles, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+    if (g_hLblLayout) SendMessageW(g_hLblLayout, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+    if (g_hLblDetails) SendMessageW(g_hLblDetails, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
+    if (g_hStatus) SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
 
 // --- Control helpers ---
@@ -104,16 +122,16 @@ static HWND CreateBtn(HWND parent, const wchar_t* text, int id, int x, int y, in
 }
 
 static HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h) {
-    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+    HWND edit = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(edit);
     return edit;
 }
 
 static HWND CreateListBox(HWND parent, int id, int x, int y, int w, int h) {
-    HWND lb = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-        WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL,
+    HWND lb = CreateWindowExW(0, L"LISTBOX", L"",
+        WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(lb);
     return lb;
@@ -136,8 +154,8 @@ static HWND CreateBoldLabel(HWND parent, const wchar_t* text, int x, int y, int 
 }
 
 static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h) {
-    HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
+    HWND edit = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_BORDER,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(edit);
     return edit;
@@ -286,19 +304,21 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     RECT rc;
     GetClientRect(hwnd, &rc);
 
-    FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    const auto& colors = ThemeGetColors();
+    FillRect(hdc, &rc, ThemeGetBgBrush());
 
     if (state.monitorRects.empty()) {
         SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colors.textDim);
         SelectObject(hdc, g_hFont);
         RECT textRc = rc;
         DrawTextW(hdc, L"No display information", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         return;
     }
 
-    int pad = 20;
+    int pad = Dpi(20);
     int drawW = rc.right - pad * 2;
-    int drawH = rc.bottom - pad * 2 - 60; // reserve space for buttons + hint
+    int drawH = rc.bottom - pad * 2 - Dpi(60);
 
     // Calculate scale from active monitors only
     if (state.totalW > 0 && state.totalH > 0) {
@@ -312,6 +332,8 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     state.offsetX = pad + (int)((drawW - state.totalW * state.scale) / 2);
     state.offsetY = pad + (int)((drawH - state.totalH * state.scale) / 2);
 
+    int cornerRadius = Dpi(4);
+
     // Draw inactive monitors first (behind active)
     for (size_t i = 0; i < state.monitorRects.size(); i++) {
         auto& mr = state.monitorRects[i];
@@ -321,14 +343,15 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         int mw = (int)(mr.width * state.scale);
         int mh = (int)(mr.height * state.scale);
 
-        HBRUSH hMonitorBg = CreateSolidBrush(RGB(220, 220, 220));
-        HPEN hMonitorBorder = CreatePen(PS_DASH, 1, RGB(150, 150, 150));
+        HBRUSH hMonitorBg = CreateSolidBrush(colors.monitorInactive);
+        HPEN hMonitorBorder = CreatePen(PS_DASH, 1, colors.monitorInactiveBorder);
 
         HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
         HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
-        Rectangle(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh);
+        RoundRect(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh, cornerRadius, cornerRadius);
 
         SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colors.textDim);
         SelectObject(hdc, g_hFont);
 
         std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
@@ -362,17 +385,17 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         COLORREF bgColor, borderColor;
         int borderWidth;
         if (isDragged) {
-            bgColor = RGB(255, 230, 180);
-            borderColor = RGB(220, 150, 50);
-            borderWidth = 3;
+            bgColor = colors.monitorDragged;
+            borderColor = colors.monitorDraggedBorder;
+            borderWidth = Dpi(3);
         } else if (isPrimary) {
-            bgColor = RGB(180, 230, 200);
-            borderColor = RGB(50, 150, 100);
-            borderWidth = 2;
+            bgColor = colors.monitorPrimary;
+            borderColor = colors.monitorPrimaryBorder;
+            borderWidth = Dpi(2);
         } else {
-            bgColor = RGB(200, 220, 255);
-            borderColor = RGB(80, 120, 200);
-            borderWidth = 2;
+            bgColor = colors.monitorActive;
+            borderColor = colors.monitorActiveBorder;
+            borderWidth = Dpi(2);
         }
 
         HBRUSH hMonitorBg = CreateSolidBrush(bgColor);
@@ -380,9 +403,10 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
 
         HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
         HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
-        Rectangle(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh);
+        RoundRect(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh, cornerRadius, cornerRadius);
 
         SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colors.text);
         SelectObject(hdc, g_hFont);
 
         std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
@@ -405,9 +429,10 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
 
     // Draw hint text
     SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, colors.textDim);
     SelectObject(hdc, g_hFont);
     std::wstring hint = L"Double-click a display to toggle on/off";
-    RECT hintRc = { pad, rc.bottom - 55, rc.right - pad, rc.bottom - 40 };
+    RECT hintRc = { pad, rc.bottom - Dpi(55), rc.right - pad, rc.bottom - Dpi(40) };
     DrawTextW(hdc, hint.c_str(), -1, &hintRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -552,18 +577,20 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         EditorState* es = (EditorState*)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)es);
 
+        ThemeApplyDarkTitleBar(hwnd);
+
         CalcEditorBounds(*es);
 
         // Create buttons
-        CreateBtn(hwnd, L"Apply", IDC_EDITOR_APPLY, 0, 0, 80, 28);
-        CreateBtn(hwnd, L"Save", IDC_EDITOR_SAVE, 0, 0, 80, 28);
-        CreateBtn(hwnd, L"Cancel", IDC_EDITOR_CANCEL, 0, 0, 80, 28);
+        CreateBtn(hwnd, L"Apply", IDC_EDITOR_APPLY, 0, 0, Dpi(80), Dpi(28));
+        CreateBtn(hwnd, L"Save", IDC_EDITOR_SAVE, 0, 0, Dpi(80), Dpi(28));
+        CreateBtn(hwnd, L"Cancel", IDC_EDITOR_CANCEL, 0, 0, Dpi(80), Dpi(28));
         return 0;
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-        mmi->ptMinTrackSize.x = 400;
-        mmi->ptMinTrackSize.y = 300;
+        mmi->ptMinTrackSize.x = Dpi(400);
+        mmi->ptMinTrackSize.y = Dpi(300);
         return 0;
     }
     case WM_SIZE: {
@@ -571,12 +598,12 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         int H = HIWORD(lParam);
         if (W <= 0 || H <= 0) return 0;
 
-        int btnW = 80;
-        int btnH = 28;
-        int gap = 8;
+        int btnW = Dpi(80);
+        int btnH = Dpi(28);
+        int gap = Dpi(8);
         int totalBtnW = btnW * 3 + gap * 2;
         int startX = (W - totalBtnW) / 2;
-        int btnY = H - 38;
+        int btnY = H - Dpi(38);
 
         MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_APPLY), startX, btnY, btnW, btnH, TRUE);
         MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_SAVE), startX + btnW + gap, btnY, btnW, btnH, TRUE);
@@ -600,7 +627,7 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // Don't start drag on button area
         RECT rc;
         GetClientRect(hwnd, &rc);
-        if (my > rc.bottom - 60) return 0;
+        if (my > rc.bottom - Dpi(60)) return 0;
 
         // Check active monitors for drag (reverse order to prioritize topmost drawn monitor)
         for (int i = (int)state->monitorRects.size() - 1; i >= 0; i--) {
@@ -922,9 +949,10 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         RECT rc;
         GetClientRect(hwnd, &rc);
 
-        FillRect(hdc, &rc, (HBRUSH)(COLOR_BTNFACE + 1));
+        const auto& colors = ThemeGetColors();
+        FillRect(hdc, &rc, ThemeGetStatusBgBrush());
 
-        HPEN hPen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNSHADOW));
+        HPEN hPen = CreatePen(PS_SOLID, 1, colors.statusBorder);
         HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
         MoveToEx(hdc, 0, 0, NULL);
         LineTo(hdc, rc.right, 0);
@@ -932,9 +960,10 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         DeleteObject(hPen);
 
         SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colors.statusText);
         SelectObject(hdc, g_hFont);
-        rc.left += 12;
-        rc.top += 4;
+        rc.left += Dpi(12);
+        rc.top += Dpi(4);
         DrawTextW(hdc, g_statusText.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         EndPaint(hwnd, &ps);
@@ -950,9 +979,10 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     RECT rc;
     GetClientRect(hwnd, &rc);
 
-    FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    const auto& colors = ThemeGetColors();
+    FillRect(hdc, &rc, ThemeGetBgBrush());
 
-    HPEN hBorder = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_BTNSHADOW));
+    HPEN hBorder = CreatePen(PS_SOLID, 1, colors.border);
     HPEN hOldPen = (HPEN)SelectObject(hdc, hBorder);
     HBRUSH hOldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
     Rectangle(hdc, 0, 0, rc.right, rc.bottom);
@@ -962,6 +992,7 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
 
     if (g_currentDisplays.empty()) {
         SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colors.textDim);
         SelectObject(hdc, g_hFont);
         RECT textRc = rc;
         DrawTextW(hdc, L"No display information", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -979,7 +1010,7 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     LONG totalH = maxY - minY;
     if (totalW == 0 || totalH == 0) return;
 
-    int pad = 20;
+    int pad = Dpi(20);
     int drawW = rc.right - pad * 2;
     int drawH = rc.bottom - pad * 2;
 
@@ -990,8 +1021,10 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     int offX = pad + (int)((drawW - totalW * scale) / 2);
     int offY = pad + (int)((drawH - totalH * scale) / 2);
 
-    HBRUSH hMonitorBg = CreateSolidBrush(RGB(200, 220, 255));
-    HPEN hMonitorBorder = CreatePen(PS_SOLID, 2, RGB(80, 120, 200));
+    HBRUSH hMonitorBg = CreateSolidBrush(colors.monitorActive);
+    HPEN hMonitorBorder = CreatePen(PS_SOLID, Dpi(2), colors.monitorActiveBorder);
+
+    int cornerRadius = Dpi(4);
 
     for (auto& d : g_currentDisplays) {
         int mx = offX + (int)((d.x - minX) * scale);
@@ -1001,9 +1034,10 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
 
         HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
         HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
-        Rectangle(hdc, mx, my, mx + mw, my + mh);
+        RoundRect(hdc, mx, my, mx + mw, my + mh, cornerRadius, cornerRadius);
 
         SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colors.text);
         SelectObject(hdc, g_hFont);
 
         RECT textRc = { mx, my, mx + mw, my + mh };
@@ -1051,17 +1085,27 @@ static LRESULT CALLBACK SaveDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         SaveDialogParams* params = (SaveDialogParams*)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)params);
 
-        CreateLabel(hwnd, L"Profile name:", 10, 12, 120, 22);
-        HWND hEdit = CreateEdit(hwnd, IDC_EDIT_NAME, 10, 38, 270, 26);
+        ThemeApplyDarkTitleBar(hwnd);
+
+        CreateLabel(hwnd, L"Profile name:", Dpi(10), Dpi(12), Dpi(120), Dpi(22));
+        HWND hEdit = CreateEdit(hwnd, IDC_EDIT_NAME, Dpi(10), Dpi(38), Dpi(270), Dpi(26));
 
         if (params && params->isOverwrite) {
             SetWindowTextW(hEdit, params->profileName.c_str());
         }
 
-        CreateBtn(hwnd, L"Save", IDC_BTN_OK, 100, 75, 90, 32);
-        CreateBtn(hwnd, L"Cancel", IDCANCEL, 200, 75, 90, 32);
+        CreateBtn(hwnd, L"Save", IDC_BTN_OK, Dpi(100), Dpi(75), Dpi(90), Dpi(32));
+        CreateBtn(hwnd, L"Cancel", IDCANCEL, Dpi(200), Dpi(75), Dpi(90), Dpi(32));
         SetFocus(hEdit);
         return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.controlBg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -1176,18 +1220,29 @@ static void UpdateHistoryPreview(HWND hPreview, int selIndex) {
 static LRESULT CALLBACK HistoryDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
-        CreateLabel(hwnd, L"History (newest first):", 10, 10, 400, 20);
+        ThemeApplyDarkTitleBar(hwnd);
 
-        HWND hList = CreateListBox(hwnd, IDC_HIST_LIST, 10, 34, 460, 150);
+        CreateLabel(hwnd, L"History (newest first):", Dpi(10), Dpi(10), Dpi(400), Dpi(20));
 
-        CreateLabel(hwnd, L"Preview:", 10, 192, 100, 20);
-        HWND hPreview = CreateMultiLineEdit(hwnd, IDC_HIST_PREVIEW, 10, 214, 460, 130);
+        HWND hList = CreateListBox(hwnd, IDC_HIST_LIST, Dpi(10), Dpi(34), Dpi(460), Dpi(150));
 
-        CreateBtn(hwnd, L"Restore", IDC_HIST_RESTORE, 300, 354, 90, 32);
-        CreateBtn(hwnd, L"Close", IDCANCEL, 400, 354, 70, 32);
+        CreateLabel(hwnd, L"Preview:", Dpi(10), Dpi(192), Dpi(100), Dpi(20));
+        HWND hPreview = CreateMultiLineEdit(hwnd, IDC_HIST_PREVIEW, Dpi(10), Dpi(214), Dpi(460), Dpi(130));
+
+        CreateBtn(hwnd, L"Restore", IDC_HIST_RESTORE, Dpi(300), Dpi(354), Dpi(90), Dpi(32));
+        CreateBtn(hwnd, L"Close", IDCANCEL, Dpi(400), Dpi(354), Dpi(70), Dpi(32));
 
         RefreshHistoryList(hList);
         return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.controlBg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -1262,15 +1317,25 @@ static LRESULT CALLBACK NameInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         NameDialogParams* params = (NameDialogParams*)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)params);
 
-        CreateLabel(hwnd, params->prompt, 10, 12, 300, 22);
-        HWND hEdit = CreateEdit(hwnd, IDC_EDIT_NAME, 10, 38, 300, 26);
+        ThemeApplyDarkTitleBar(hwnd);
+
+        CreateLabel(hwnd, params->prompt, Dpi(10), Dpi(12), Dpi(300), Dpi(22));
+        HWND hEdit = CreateEdit(hwnd, IDC_EDIT_NAME, Dpi(10), Dpi(38), Dpi(300), Dpi(26));
         if (!params->defaultValue.empty()) {
             SetWindowTextW(hEdit, params->defaultValue.c_str());
         }
-        CreateBtn(hwnd, L"OK", IDC_BTN_OK, 120, 75, 90, 32);
-        CreateBtn(hwnd, L"Cancel", IDCANCEL, 220, 75, 90, 32);
+        CreateBtn(hwnd, L"OK", IDC_BTN_OK, Dpi(120), Dpi(75), Dpi(90), Dpi(32));
+        CreateBtn(hwnd, L"Cancel", IDCANCEL, Dpi(220), Dpi(75), Dpi(90), Dpi(32));
         SetFocus(hEdit);
         return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.controlBg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -1358,7 +1423,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     switch (msg) {
     case WM_CREATE: {
         g_hMainWnd = hwnd;
+        DpiInit(hwnd);
+        ThemeInit();
         CreateFonts();
+        ThemeApplyDarkTitleBar(hwnd);
         HistoryInit();
 
         CreateMenuBar(hwnd);
@@ -1376,7 +1444,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hEditProfileName = CreateEdit(hwnd, IDC_EDIT_PROFILE_NAME, 0, 0, 100, 26);
         g_hBtnSave = CreateBtn(hwnd, L"Save", IDC_BTN_SAVE, 0, 0, 60, 26);
         g_hBtnLoad = CreateBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
-        g_hBtnEdit = CreateWindowExW(0, L"BUTTON", L"Edit \u25BC",
+        g_hBtnEdit = CreateWindowExW(0, L"BUTTON", L"Edit ▼",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             0, 0, 65, 26, hwnd, (HMENU)(intptr_t)IDC_BTN_EDIT, g_hInst, NULL);
         SetFont(g_hBtnEdit);
@@ -1398,10 +1466,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
         return 0;
     }
+    case WM_DPICHANGED: {
+        DpiUpdate(wParam);
+        CreateFonts();
+        ReapplyFonts();
+        // Resize window using suggested rect
+        RECT* rc = (RECT*)lParam;
+        SetWindowPos(hwnd, NULL, rc->left, rc->top,
+                     rc->right - rc->left, rc->bottom - rc->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_SETTINGCHANGE: {
+        if (ThemeHandleSettingChange(lParam)) {
+            ThemeApplyDarkTitleBar(hwnd);
+            InvalidateRect(hwnd, NULL, TRUE);
+            // Invalidate child windows
+            EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
+                InvalidateRect(child, NULL, TRUE);
+                return TRUE;
+            }, 0);
+        }
+        break;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.controlBg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
+    }
+    case WM_ERASEBKGND: {
+        HDC hdc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, ThemeGetBgBrush());
+        return 1;
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-        mmi->ptMinTrackSize.x = 700;
-        mmi->ptMinTrackSize.y = 400;
+        mmi->ptMinTrackSize.x = Dpi(700);
+        mmi->ptMinTrackSize.y = Dpi(400);
         return 0;
     }
     case WM_SIZE: {
@@ -1409,17 +1516,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int H = HIWORD(lParam);
         if (W <= 0 || H <= 0) return 0;
 
-        const int PAD = 12;
-        const int LEFT_W = 180;
-        const int LABEL_H = 18;
-        const int GAP = 6;
-        const int STATUS_H = 26;
-        const int BTN_H = 26;
-        const int REFRESH_H = 26;
+        const int PAD = Dpi(12);
+        const int LEFT_W = Dpi(180);
+        const int LABEL_H = Dpi(18);
+        const int GAP = Dpi(6);
+        const int STATUS_H = Dpi(26);
+        const int BTN_H = Dpi(26);
+        const int REFRESH_H = Dpi(26);
 
         int rightX = LEFT_W + PAD * 2;
         int rightW = W - rightX - PAD;
-        if (rightW < 200) rightW = 200;
+        if (rightW < Dpi(200)) rightW = Dpi(200);
 
         int contentBottom = H - STATUS_H;
 
@@ -1430,7 +1537,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int refreshY = contentBottom - PAD - REFRESH_H;
         int listY = lblY + LABEL_H + GAP;
         int listH = refreshY - listY - GAP;
-        if (listH < 50) listH = 50;
+        if (listH < Dpi(50)) listH = Dpi(50);
         MoveWindow(g_hProfileList, PAD, listY, LEFT_W, listH, TRUE);
         MoveWindow(g_hBtnRefresh, PAD, refreshY, LEFT_W, REFRESH_H, TRUE);
 
@@ -1439,26 +1546,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
 
         int layoutY = PAD + LABEL_H + GAP;
-        int detailTextH = 60;
+        int detailTextH = Dpi(60);
         int controlsH = LABEL_H + GAP + BTN_H + GAP;
         int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
-        if (layoutH < 80) layoutH = 80;
+        if (layoutH < Dpi(80)) layoutH = Dpi(80);
 
         MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
 
         // Controls row: "Details:" | [name input] | [Save] [Load] [Edit]
         int ctrlRowY = layoutY + layoutH + PAD;
-        int lblW = 55;
-        MoveWindow(g_hLblDetails, rightX, ctrlRowY + 4, lblW, LABEL_H, TRUE);
+        int lblW = Dpi(55);
+        MoveWindow(g_hLblDetails, rightX, ctrlRowY + Dpi(4), lblW, LABEL_H, TRUE);
 
-        int btnW1 = 60;
-        int btnW2 = 65;
-        int btnGap = 4;
+        int btnW1 = Dpi(60);
+        int btnW2 = Dpi(65);
+        int btnGap = Dpi(4);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
         int inputX = rightX + lblW + GAP;
         int buttonsX = rightX + rightW - buttonsW;
         int inputW = buttonsX - inputX - GAP;
-        if (inputW < 80) inputW = 80;
+        if (inputW < Dpi(80)) inputW = Dpi(80);
 
         MoveWindow(g_hEditProfileName, inputX, ctrlRowY, inputW, BTN_H, TRUE);
         MoveWindow(g_hBtnSave, buttonsX, ctrlRowY, btnW1, BTN_H, TRUE);
@@ -1641,7 +1748,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND hEditor = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_Editor",
                 title.c_str(),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-                CW_USEDEFAULT, CW_USEDEFAULT, 600, 500,
+                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(600), Dpi(500),
                 g_hMainWnd, NULL, g_hInst, es);
             ShowWindow(hEditor, SW_SHOW);
             return 0;
@@ -1674,7 +1781,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_Save",
                 L"Save New Profile",
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                CW_USEDEFAULT, CW_USEDEFAULT, 310, 155,
+                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(310), Dpi(155),
                 g_hMainWnd, NULL, g_hInst, &params);
             ShowWindow(hDlg, SW_SHOW);
             return 0;
@@ -1695,7 +1802,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_NameInput",
                 L"Copy Profile",
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                CW_USEDEFAULT, CW_USEDEFAULT, 340, 155,
+                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(340), Dpi(155),
                 g_hMainWnd, NULL, g_hInst, &copyParams);
             ShowWindow(hDlg, SW_SHOW);
             return 0;
@@ -1716,7 +1823,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_NameInput",
                 L"Rename Profile",
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                CW_USEDEFAULT, CW_USEDEFAULT, 340, 155,
+                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(340), Dpi(155),
                 g_hMainWnd, NULL, g_hInst, &renameParams);
             ShowWindow(hDlg, SW_SHOW);
             return 0;
@@ -1763,7 +1870,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_History",
                 L"History",
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                CW_USEDEFAULT, CW_USEDEFAULT, 500, 440,
+                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(500), Dpi(440),
                 g_hMainWnd, NULL, g_hInst, NULL);
             ShowWindow(hDlg, SW_SHOW);
             return 0;
@@ -1790,6 +1897,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         CleanupProfileListData();
         DeleteObject(g_hFont);
         DeleteObject(g_hFontBold);
+        ThemeCleanup();
         PostQuitMessage(0);
         return 0;
     }
@@ -1816,13 +1924,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
+    // Initialize DPI from system before any window creation
+    {
+        HDC hdc = GetDC(NULL);
+        g_dpiScale = GetDeviceCaps(hdc, LOGPIXELSY) / 96.0f;
+        ReleaseDC(NULL, hdc);
+    }
+
+    // Initialize theme before window class registration
+    ThemeInit();
+
+    // Load application icon
+    g_hIconApp = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP));
+    g_hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP),
+                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+
     // Main window class
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = L"DisplayMenuClass";
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    wc.hIcon = g_hIconApp;
+    wc.hIconSm = g_hIconSm;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wc);
 
     // Save dialog class
@@ -1831,7 +1957,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcSave.lpfnWndProc = SaveDlgProc;
     wcSave.hInstance = hInstance;
     wcSave.lpszClassName = L"DisplayMenuClass_Save";
-    wcSave.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    wcSave.hIcon = g_hIconApp;
+    wcSave.hIconSm = g_hIconSm;
+    wcSave.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcSave.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcSave);
 
     // Name input dialog class
@@ -1840,7 +1969,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcName.lpfnWndProc = NameInputDlgProc;
     wcName.hInstance = hInstance;
     wcName.lpszClassName = L"DisplayMenuClass_NameInput";
-    wcName.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    wcName.hIcon = g_hIconApp;
+    wcName.hIconSm = g_hIconSm;
+    wcName.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcName.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcName);
 
     // History dialog class
@@ -1849,7 +1981,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcHist.lpfnWndProc = HistoryDlgProc;
     wcHist.hInstance = hInstance;
     wcHist.lpszClassName = L"DisplayMenuClass_History";
-    wcHist.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    wcHist.hIcon = g_hIconApp;
+    wcHist.hIconSm = g_hIconSm;
+    wcHist.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcHist.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcHist);
 
     // Status bar class
@@ -1858,7 +1993,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcStatus.lpfnWndProc = StatusProc;
     wcStatus.hInstance = hInstance;
     wcStatus.lpszClassName = L"DisplayMenuStatus";
-    wcStatus.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wcStatus.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcStatus.hbrBackground = ThemeGetStatusBgBrush();
     RegisterClassExW(&wcStatus);
 
     // Layout visualization class
@@ -1867,7 +2003,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcLayout.lpfnWndProc = LayoutProc;
     wcLayout.hInstance = hInstance;
     wcLayout.lpszClassName = L"DisplayMenuLayout";
-    wcLayout.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    wcLayout.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcLayout.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcLayout);
 
     // Editor window class
@@ -1877,15 +2014,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcEditor.lpfnWndProc = EditorWndProc;
     wcEditor.hInstance = hInstance;
     wcEditor.lpszClassName = L"DisplayMenuClass_Editor";
-    wcEditor.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+    wcEditor.hIcon = g_hIconApp;
+    wcEditor.hIconSm = g_hIconSm;
+    wcEditor.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcEditor.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcEditor);
 
     HWND hwnd = CreateWindowExW(
         0, L"DisplayMenuClass", L"Display Toggle",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
-        CW_USEDEFAULT, CW_USEDEFAULT, 700, 480,
+        CW_USEDEFAULT, CW_USEDEFAULT, Dpi(700), Dpi(480),
         NULL, NULL, hInstance, NULL
     );
+
+    // Set icon for taskbar / Alt-Tab
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_hIconApp);
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hIconSm);
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);

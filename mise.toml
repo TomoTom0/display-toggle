@@ -4,11 +4,11 @@ run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp src/coo
 
 [tasks.build-menu]
 description = "Build display_menu.exe (GUI)"
-run = "cmd.exe /c 'g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp -luser32 -lole32 -lcomctl32 -static -mwindows'"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -static -mwindows'"
 
 [tasks.build-all]
 description = "Build all executables"
-run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp -luser32 -lole32 -lcomctl32 -static -mwindows'"
+run = "cmd.exe /c 'g++ -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && g++ -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -static -mwindows'"
 
 [tasks.list]
 description = "List active displays"
@@ -36,4 +36,13 @@ run = "cmd.exe /c 'dist/display_toggle.exe generate'"
 
 [tasks.test]
 description = "Build and run all unit tests"
-run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe && g++ -o tmp/test_profile_match.exe tests/test_profile_match.cpp src/coord_util.cpp && tmp\\test_profile_match.exe'"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe && g++ -o tmp/test_profile_match.exe tests/test_profile_match.cpp src/coord_util.cpp && tmp\\test_profile_match.exe && g++ -o tmp/test_theme.exe tests/test_theme.cpp src/theme.cpp -lgdi32 && tmp\\test_theme.exe && g++ -o tmp/test_dpi.exe tests/test_dpi.cpp src/dpi.cpp -lgdi32 && tmp\\test_dpi.exe'"
+
+[tasks.generate-icons]
+description = "Generate placeholder icons for MSIX packaging (requires Pillow)"
+run = "python packaging/generate-placeholder-icons.py"
+
+[tasks.package]
+description = "Build MSIX package for Microsoft Store (requires Windows SDK)"
+run = "cmd.exe /c 'packaging\\make-package.bat'"
+depends = ["build-all"]

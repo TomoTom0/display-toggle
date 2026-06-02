@@ -654,9 +654,22 @@ int GenerateLaunchers() {
         src << "}" << std::endl;
         src.close();
 
-        // g++でコンパイル
+        // g++でコンパイル（cmdウィンドウを開かない）
         std::wstring compileCmd = L"g++ -o \"" + exePath + L"\" \"" + srcPath + L"\" -static -mwindows";
-        int ret = _wsystem(compileCmd.c_str());
+        STARTUPINFOW csi = {sizeof(csi)};
+        csi.dwFlags = STARTF_USESHOWWINDOW;
+        csi.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION cpi;
+        int ret = 1;
+        if (CreateProcessW(NULL, &compileCmd[0], NULL, NULL, FALSE,
+                           CREATE_NO_WINDOW, NULL, NULL, &csi, &cpi)) {
+            WaitForSingleObject(cpi.hProcess, INFINITE);
+            DWORD exitCode = 1;
+            GetExitCodeProcess(cpi.hProcess, &exitCode);
+            ret = static_cast<int>(exitCode);
+            CloseHandle(cpi.hProcess);
+            CloseHandle(cpi.hThread);
+        }
 
         // ソースファイルを削除
         _wremove(srcPath.c_str());
