@@ -131,4 +131,41 @@ src/
   display_toggle_core.h  # 共通宣言
   history.h              # 履歴管理宣言
   history.cpp            # 履歴管理実装
+  theme.h                # テーマシステム宣言
+  theme.cpp              # ライト/ダークテーマ管理
+  dpi.h                  # DPIスケーリング宣言
+  dpi.cpp                # DPI対応ユーティリティ
 ```
+
+## Theme System
+
+### Architecture
+- `theme.h/cpp` がWindowsシステムテーマ（ライト/ダーク）を検出し、`AppTheme` enum (`Light` / `Dark`) を管理
+- `ThemeColors` 構造体に全UI要素の色を定義（背景、テキスト、ボーダー、モニター描画色など）
+- ライト・ダークそれぞれのカラーパレットを静的定数として保持
+- ブラシ（`HBRUSH`）はキャッシュし、テーマ変更時に再生成
+
+### Theme Detection
+1. `ThemeInit()`: レジストリの `AppsUseLightTheme` を読み取り
+2. `ThemeHandleSettingChange()`: `WM_SETTINGCHANGE` / `ImmersiveColorSet` でシステムテーマ変更を検知
+3. `ThemeApplyDarkTitleBar()`: `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` でタイトルバーをダーク化
+
+### Color Consumers
+- メインウィンドウ背景: `ThemeGetBgBrush()`
+- コントロール背景: `ThemeGetControlBgBrush()`
+- ステータスバー背景: `ThemeGetStatusBgBrush()`
+- モニター描画: `ThemeGetColors()` から各モニター状態の色を取得（active/primary/dragged/inactive）
+
+## DPI Scaling
+
+### Approach
+- アプリケーションマニフェスト (`app.manifest`) で Per-Monitor DPI Aware V2 を宣言
+- `Dpi()` 関数: ピクセル値を現在のDPI倍率でスケーリング（`MulDiv(value, dpi, 96)`）
+- `DpiCreateFont()`: DPI対応フォント作成ユーティリティ
+- `WM_DPICHANGED` ハンドラでフォント再作成 + `ReapplyFonts()` で全コントロールに再適用
+
+### DPI-applied Values
+- パディング、マージン、コントロールサイズ
+- フォントサイズ
+- モニター描画の角丸半径、ボーダー幅
+- ヒントテキストの位置

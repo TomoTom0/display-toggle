@@ -62,6 +62,24 @@ Details ラベルの右に配置:
 
 present選択時はEdit無効化。
 
+## Theme (Light / Dark Mode)
+
+Windowsのアプリテーマ設定（ライト/ダーク）に自動追従する。
+
+- **検出方法**: レジストリ `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme` を読み取り
+- **タイトルバー**: ダークモード時は `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` でダークタイトルバーを適用
+- **配色**: 背景・テキスト・ボーダー・モニター描画色などすべてテーマに応じて切り替え
+- **動的切替**: `WM_SETTINGCHANGE` (`ImmersiveColorSet`) でテーマ変更を検知し、即座に反映
+
+## DPI Scaling
+
+高DPI環境での正しい表示に対応する。
+
+- **DPI認識**: アプリケーションマニフェストで Per-Monitor DPI Aware V2 を宣言
+- **スケーリング**: `Dpi()` 関数でピクセル値を現在のDPIに応じてスケーリング（パディング、フォントサイズ、描画座標など）
+- **フォント**: `DpiCreateFont()` でDPI対応フォントを作成
+- **DPI変更時**: `WM_DPICHANGED` でフォントを再作成し、全コントロールに再適用
+
 ## Menu Bar
 
 ### Save New (direct action)
@@ -90,3 +108,9 @@ Overwritten and deleted profiles are automatically saved as snapshots.
 | display_menu.exe | bin/ | GUI（手動で開く） |
 | display_toggle.exe | dist/ | CLI（開発用） |
 | Individual launchers | bin/individual/ | プロファイル別ランチャー |
+
+## Visual Details
+
+- モニター描画は `RoundRect` で角丸表示
+- コントロールのボーダーは `WS_BORDER` スタイルを使用（`WS_EX_CLIENTEDGE` から変更）
+- アプリケーションアイコンはリソース `IDI_APP` (101) から読み込み
