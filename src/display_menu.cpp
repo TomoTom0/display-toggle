@@ -1099,13 +1099,19 @@ static LRESULT CALLBACK SaveDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         SetFocus(hEdit);
         return 0;
     }
-    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.bg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
+    }
     case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
-        return (LRESULT)ThemeGetBgBrush();
+        return (LRESULT)ThemeGetControlBgBrush();
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -1235,14 +1241,20 @@ static LRESULT CALLBACK HistoryDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         RefreshHistoryList(hList);
         return 0;
     }
-    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.bg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
+    }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
-        return (LRESULT)ThemeGetBgBrush();
+        return (LRESULT)ThemeGetControlBgBrush();
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -1329,13 +1341,19 @@ static LRESULT CALLBACK NameInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         SetFocus(hEdit);
         return 0;
     }
-    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.bg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
+    }
     case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
-        return (LRESULT)ThemeGetBgBrush();
+        return (LRESULT)ThemeGetControlBgBrush();
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -1489,14 +1507,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     }
-    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.bg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
+    }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
-        return (LRESULT)ThemeGetBgBrush();
+        return (LRESULT)ThemeGetControlBgBrush();
     }
     case WM_ERASEBKGND: {
         HDC hdc = (HDC)wParam;
@@ -1937,7 +1961,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // Load application icon
     g_hIconApp = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP));
     g_hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP),
-                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR | LR_SHARED);
 
     // Main window class
     WNDCLASSEXW wc = {};

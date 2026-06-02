@@ -92,13 +92,13 @@ def generate_content_types(staging: Path) -> str:
 
 def create_msix(staging: Path, output: Path):
     """Create MSIX (OPC ZIP) from staging directory."""
+    # Write [Content_Types].xml to staging first so it is included in the block map
+    content_types = generate_content_types(staging)
+    (staging / "[Content_Types].xml").write_text(content_types, encoding="utf-8")
+
     # Write AppxBlockMap.xml to staging
     block_map = generate_block_map(staging)
     (staging / "AppxBlockMap.xml").write_text(block_map, encoding="utf-8")
-
-    # Write [Content_Types].xml to staging
-    content_types = generate_content_types(staging)
-    (staging / "[Content_Types].xml").write_text(content_types, encoding="utf-8")
 
     # Create ZIP (MSIX is stored uncompressed for payload, compressed for metadata)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as zf:

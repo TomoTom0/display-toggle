@@ -80,18 +80,6 @@ void ThemeInit() {
     }
     g_theme = (value == 0) ? AppTheme::Dark : AppTheme::Light;
 
-    // Debug: write detection result to tmp/theme_debug.txt
-    {
-        char buf[512];
-        int len = snprintf(buf, sizeof(buf),
-            "openResult=%ld queryResult=%ld type=%lu value=%lu g_theme=%d\n",
-            (long)openResult, (long)queryResult,
-            (unsigned long)type, (unsigned long)value,
-            (int)g_theme);
-        FILE* f = fopen("tmp/theme_debug.txt", "w");
-        if (f) { fwrite(buf, 1, len, f); fclose(f); }
-    }
-
     InvalidateBrushes();
 }
 
