@@ -57,3 +57,11 @@ int CountAvailableDisplays(const std::vector<DisplayId>& profileDisplays,
 // Check if a profile can be loaded (all its displays are available)
 bool IsProfileLoadable(const std::vector<DisplayId>& profileDisplays,
                        const std::vector<DisplayId>& currentDisplays);
+
+// Profile file format v2 header. Files written before versioning have no
+// header and start directly with the path count; the magic can never be a
+// valid legacy path count, so the two are unambiguous.
+inline bool HasProfileFileHeader(const char* first4) {
+    return first4[0] == 'E' && first4[1] == 'D' && first4[2] == 'S' && first4[3] == 'P';
+}
+constexpr unsigned int kProfileFormatVersion = 2;

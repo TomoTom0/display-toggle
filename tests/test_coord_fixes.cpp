@@ -87,6 +87,15 @@ TEST(ui_to_display_zero_scale) {
     ASSERT_EQ(p.y, 0);
 }
 
+TEST(profile_header_recognised) {
+    ASSERT_TRUE(HasProfileFileHeader("EDSP"));
+    // A legacy file starts with a small pathCount: its first bytes can
+    // never be the magic.
+    size_t legacyCount = 3;
+    ASSERT_FALSE(HasProfileFileHeader(reinterpret_cast<const char*>(&legacyCount)));
+    ASSERT_TRUE(kProfileFormatVersion == 2);
+}
+
 int main() {
     printf("\n[IsValidProfileName - audit]\n");
     RUN_TEST(valid_name_rejects_separators);
@@ -102,6 +111,9 @@ int main() {
 
     printf("\n[CoordUIToDisplay - audit]\n");
     RUN_TEST(ui_to_display_zero_scale);
+
+    printf("\n[Profile format - audit]\n");
+    RUN_TEST(profile_header_recognised);
 
     TEST_SUMMARY();
     return g_testsFailed > 0 ? 1 : 0;

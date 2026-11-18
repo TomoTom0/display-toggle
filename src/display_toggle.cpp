@@ -81,6 +81,13 @@ bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
         return false;
     }
 
+    // Format v2 header (magic + version). Older files have no header;
+    // LoadSavedState still reads them.
+    const char magic[4] = { 'E', 'D', 'S', 'P' };
+    unsigned int formatVersion = kProfileFormatVersion;
+    file.write(magic, sizeof(magic));
+    file.write(reinterpret_cast<const char*>(&formatVersion), sizeof(formatVersion));
+
     size_t pathCount = paths.size();
     size_t modeCount = modes.size();
 
@@ -126,6 +133,21 @@ bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
     std::streamoff fileSize = file.tellg();
     if (fileSize < 0) return false;
     file.seekg(0, std::ios::beg);
+
+    // Optional v2 header: magic + version. Legacy files start directly
+    // with pathCount, whose first bytes can never equal the magic.
+    {
+        char magic[4] = {};
+        file.read(magic, sizeof(magic));
+        if (!file) return false;
+        if (HasProfileFileHeader(magic)) {
+            unsigned int formatVersion = 0;
+            file.read(reinterpret_cast<char*>(&formatVersion), sizeof(formatVersion));
+            if (!file || formatVersion != kProfileFormatVersion) return false;
+        } else {
+            file.seekg(0, std::ios::beg);
+        }
+    }
 
     size_t pathCount = 0, modeCount = 0;
     file.read(reinterpret_cast<char*>(&pathCount), sizeof(pathCount));
