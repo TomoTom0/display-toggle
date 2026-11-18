@@ -127,7 +127,25 @@ def main():
         )
         sys.exit(1)
 
+    # Refuse to package a manifest that still carries placeholders: such a
+    # package can never be installed or signed meaningfully, and reporting
+    # success for it hid exactly that in the past.
+    manifest = STAGING_DIR / "AppxManifest.xml"
+    if not manifest.exists():
+        print("ERROR: AppxManifest.xml not found in staging directory.")
+        sys.exit(2)
+    if "PLACEHOLDER" in manifest.read_text(encoding="utf-8", errors="ignore"):
+        print(
+            "ERROR: AppxManifest.xml still contains PLACEHOLDER values.\n"
+            "Set the real Publisher / PublisherDisplayName in "
+            "packaging/AppxManifest.xml before packaging."
+        )
+        sys.exit(2)
+
     create_msix(STAGING_DIR, output_path)
+    print("NOTE: this package is UNSIGNED. Windows will refuse to install "
+          "it until it is signed with a certificate matching the manifest "
+          "Publisher (signtool / MakeAppx sign).")
 
 
 if __name__ == "__main__":

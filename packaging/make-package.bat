@@ -28,6 +28,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+REM --- Refuse placeholder manifests ---
+findstr /C:"PLACEHOLDER" "%PACKAGING_DIR%\AppxManifest.xml" >nul
+if not errorlevel 1 (
+    echo ERROR: AppxManifest.xml contains PLACEHOLDER values. Set the real Publisher first.
+    exit /b 2
+)
+
 REM --- Copy manifest ---
 copy /y "%PACKAGING_DIR%\AppxManifest.xml" "%STAGING_DIR%\"
 
@@ -68,7 +75,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo SUCCESS: %OUTPUT_DIR%\EasyDisplaySwitcher.msix created.
+echo CREATED ^(UNSIGNED^): %OUTPUT_DIR%\EasyDisplaySwitcher.msix - signing is still required before Windows will install it.
 
 REM --- Clean staging ---
 rmdir /s /q "%STAGING_DIR%"

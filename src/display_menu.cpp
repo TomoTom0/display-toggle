@@ -119,7 +119,7 @@ static void ReapplyFonts() {
 
 static HWND CreateBtn(HWND parent, const wchar_t* text, int id, int x, int y, int w, int h) {
     HWND btn = CreateWindowExW(0, L"BUTTON", text,
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(btn);
     return btn;
@@ -127,7 +127,7 @@ static HWND CreateBtn(HWND parent, const wchar_t* text, int id, int x, int y, in
 
 static HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h) {
     HWND edit = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(edit);
     return edit;
@@ -135,7 +135,7 @@ static HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h) {
 
 static HWND CreateListBox(HWND parent, int id, int x, int y, int w, int h) {
     HWND lb = CreateWindowExW(0, L"LISTBOX", L"",
-        WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL | WS_BORDER,
+        WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(lb);
     return lb;
@@ -1484,7 +1484,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hBtnSave = CreateBtn(hwnd, L"Save", IDC_BTN_SAVE, 0, 0, 60, 26);
         g_hBtnLoad = CreateBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
         g_hBtnEdit = CreateWindowExW(0, L"BUTTON", L"Edit ▼",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
             0, 0, 65, 26, hwnd, (HMENU)(intptr_t)IDC_BTN_EDIT, g_hInst, NULL);
         SetFont(g_hBtnEdit);
 
@@ -1986,6 +1986,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hInst = hInstance;
 
+    // Single instance: a second launch focuses the existing window
+    // instead of opening a competing copy (both would write the same
+    // profile/history files).
+    static HANDLE hSingleInstance = CreateMutexW(
+        NULL, FALSE, L"Local\\EasyDisplaySwitcher.SingleInstance");
+    if (hSingleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // The first instance may not have created its window yet; retry
+        // briefly before giving up silently.
+        HWND existing = NULL;
+        for (int i = 0; i < 10 && !existing; i++) {
+            existing = FindWindowW(L"DisplayMenuClass", NULL);
+            if (!existing) Sleep(100);
+        }
+        if (existing) {
+            if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        }
+        return 0;
+    }
+
     // Set working directory to project root (parent of exe's directory)
     // for bin/ and dist/ access
     {
@@ -2115,6 +2135,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        // Keyboard navigation (Tab / Shift+Tab / arrow keys in groups,
+        // Enter for the default button) for the main window and the
+        // modeless dialog windows, whose controls carry WS_TABSTOP.
+        HWND root = GetAncestor(msg.hwnd, GA_ROOT);
+        if (root && IsDialogMessageW(root, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
