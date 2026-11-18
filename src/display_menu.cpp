@@ -84,8 +84,12 @@ static bool g_isPresentSelected = true;
 // --- Font helpers ---
 
 static void CreateFonts() {
-    g_hFont = DpiCreateFont(14, FW_NORMAL);
-    g_hFontBold = DpiCreateFont(14, FW_BOLD);
+    HFONT hNew = DpiCreateFont(14, FW_NORMAL);
+    HFONT hNewBold = DpiCreateFont(14, FW_BOLD);
+    if (g_hFont) DeleteObject(g_hFont);
+    if (g_hFontBold) DeleteObject(g_hFontBold);
+    g_hFont = hNew;
+    g_hFontBold = hNewBold;
 }
 
 static void SetFont(HWND hwnd) {
@@ -437,14 +441,15 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
 }
 
 static void SnapMonitor(EditorState& state, int movedIndex) {
-    const int SNAP_THRESHOLD = 10; // UI pixels
+    const int SNAP_THRESHOLD = Dpi(10); // UI pixels
     auto& mr = state.monitorRects[movedIndex];
 
     POINT movedTL = DisplayToUI(state, mr.x, mr.y);
     POINT movedBR = DisplayToUI(state, mr.x + mr.width, mr.y + mr.height);
 
     LONG bestDx = 0, bestDy = 0;
-    int bestDist = SNAP_THRESHOLD + 1;
+    int bestDistX = SNAP_THRESHOLD + 1;
+    int bestDistY = SNAP_THRESHOLD + 1;
 
     for (size_t i = 0; i < state.monitorRects.size(); i++) {
         if ((int)i == movedIndex) continue;
@@ -462,9 +467,9 @@ static void SnapMonitor(EditorState& state, int movedIndex) {
         };
         for (auto& ep : hEdges) {
             int dist = abs(ep.moved + bestDx - ep.other);
-            if (dist <= SNAP_THRESHOLD && dist < bestDist) {
+            if (dist <= SNAP_THRESHOLD && dist < bestDistX) {
                 bestDx = ep.other - ep.moved;
-                bestDist = dist;
+                bestDistX = dist;
             }
         }
 
@@ -475,9 +480,9 @@ static void SnapMonitor(EditorState& state, int movedIndex) {
         };
         for (auto& ep : vEdges) {
             int dist = abs(ep.moved + bestDy - ep.other);
-            if (dist <= SNAP_THRESHOLD && dist < bestDist) {
+            if (dist <= SNAP_THRESHOLD && dist < bestDistY) {
                 bestDy = ep.other - ep.moved;
-                bestDist = dist;
+                bestDistY = dist;
             }
         }
     }
@@ -684,6 +689,11 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         InvalidateRect(hwnd, NULL, TRUE);
         return 0;
+    }
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE: {
+        if (state) state->dragIndex = -1;
+        break;
     }
     case WM_LBUTTONUP: {
         if (!state || state->dragIndex < 0) break;
@@ -1123,6 +1133,10 @@ static LRESULT CALLBACK SaveDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 MessageBoxW(hwnd, L"Enter a profile name.", L"Error", MB_OK);
                 return 0;
             }
+            if (!IsValidProfileName(name)) {
+                MessageBoxW(hwnd, L"Invalid profile name. Names must not contain \\ / : * ? \" < > |, must not end with a dot or space, and must not be a reserved device name.", L"Error", MB_OK);
+                return 0;
+            }
 
             // Check if profile exists (for history snapshot)
             if (ProfileExists(name)) {
@@ -1365,6 +1379,10 @@ static LRESULT CALLBACK NameInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 MessageBoxW(hwnd, L"Enter a name.", L"Error", MB_OK);
                 return 0;
             }
+            if (!IsValidProfileName(newName)) {
+                MessageBoxW(hwnd, L"Invalid profile name. Names must not contain \\ / : * ? \" < > |, must not end with a dot or space, and must not be a reserved device name.", L"Error", MB_OK);
+                return 0;
+            }
             NameDialogParams* params = (NameDialogParams*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
             if (params->isRename) {
@@ -1442,7 +1460,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_CREATE: {
         g_hMainWnd = hwnd;
         DpiInit(hwnd);
-        ThemeInit();
+        // Do not call ThemeInit() here: it invalidates the cached theme
+        // brushes, which are still registered as the background brushes of
+        // every window class. ThemeInit() already ran in WinMain before
+        // class registration.
         CreateFonts();
         ThemeApplyDarkTitleBar(hwnd);
         HistoryInit();
@@ -1494,6 +1515,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                      rc->right - rc->left, rc->bottom - rc->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
+    }
+    case WM_DISPLAYCHANGE: {
+        RefreshPresent();
+        RefreshProfileList();
+        break;
     }
     case WM_SETTINGCHANGE: {
         if (ThemeHandleSettingChange(lParam)) {
@@ -1615,6 +1641,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::wstring name(buf);
                 if (name.empty()) {
                     MessageBoxW(hwnd, L"Enter a profile name.", L"Error", MB_OK);
+                    return 0;
+                }
+                if (!IsValidProfileName(name)) {
+                    MessageBoxW(hwnd, L"Invalid profile name.", L"Error", MB_OK);
                     return 0;
                 }
                 if (ProfileExists(name)) {
@@ -1774,6 +1804,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
                 CW_USEDEFAULT, CW_USEDEFAULT, Dpi(600), Dpi(500),
                 g_hMainWnd, NULL, g_hInst, es);
+            if (!hEditor) {
+                EnableWindow(g_hMainWnd, TRUE);
+                SetStatus(L"Failed to open the window.");
+                return 0;
+            }
             ShowWindow(hEditor, SW_SHOW);
             return 0;
         }
@@ -1807,6 +1842,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 CW_USEDEFAULT, CW_USEDEFAULT, Dpi(310), Dpi(155),
                 g_hMainWnd, NULL, g_hInst, &params);
+            if (!hDlg) {
+                EnableWindow(g_hMainWnd, TRUE);
+                SetStatus(L"Failed to open the window.");
+                return 0;
+            }
             ShowWindow(hDlg, SW_SHOW);
             return 0;
         }
@@ -1828,6 +1868,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 CW_USEDEFAULT, CW_USEDEFAULT, Dpi(340), Dpi(155),
                 g_hMainWnd, NULL, g_hInst, &copyParams);
+            if (!hDlg) {
+                EnableWindow(g_hMainWnd, TRUE);
+                SetStatus(L"Failed to open the window.");
+                return 0;
+            }
             ShowWindow(hDlg, SW_SHOW);
             return 0;
         }
@@ -1849,6 +1894,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 CW_USEDEFAULT, CW_USEDEFAULT, Dpi(340), Dpi(155),
                 g_hMainWnd, NULL, g_hInst, &renameParams);
+            if (!hDlg) {
+                EnableWindow(g_hMainWnd, TRUE);
+                SetStatus(L"Failed to open the window.");
+                return 0;
+            }
             ShowWindow(hDlg, SW_SHOW);
             return 0;
         }
@@ -1896,6 +1946,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 CW_USEDEFAULT, CW_USEDEFAULT, Dpi(500), Dpi(440),
                 g_hMainWnd, NULL, g_hInst, NULL);
+            if (!hDlg) {
+                EnableWindow(g_hMainWnd, TRUE);
+                SetStatus(L"Failed to open the window.");
+                return 0;
+            }
             ShowWindow(hDlg, SW_SHOW);
             return 0;
         }

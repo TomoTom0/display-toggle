@@ -1,5 +1,6 @@
 #include "history.h"
 #include "display_toggle_core.h"
+#include "coord_util.h"
 #include "json.hpp"
 #include <windows.h>
 #include <fstream>
@@ -98,6 +99,16 @@ static bool SaveMetadata(const std::vector<HistoryEntry>& entries) {
     return true;
 }
 
+// Values read from history.json are data, not paths: a file name coming
+// from there must never be able to leave the history directory.
+static bool IsSafeHistoryFileName(const std::wstring& name) {
+    if (name.empty()) return false;
+    if (name.find(L"\\") != std::wstring::npos) return false;
+    if (name.find(L'/') != std::wstring::npos) return false;
+    if (name.find(L':') != std::wstring::npos) return false;
+    return true;
+}
+
 static std::wstring GetCurrentTimestamp() {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -156,6 +167,22 @@ bool HistorySaveSnapshot(const std::wstring& profileName, HistoryAction action,
     std::wstring timestamp = GetCurrentTimestamp();
     const wchar_t* actionStr = (action == HistoryAction::Overwrite) ? L"overwrite" : L"delete";
     std::wstring filename = MakeHistoryFilename(timestamp, actionStr, profileName);
+    // Second-resolution timestamps collide when the same profile is
+    // overwritten twice within one second; disambiguate instead of
+    // silently replacing the earlier snapshot.
+    {
+        std::wstring base = filename.substr(0, filename.size() - 4);
+        int suffix = 2;
+        auto nameTaken = [&](const std::wstring& cand) {
+            if (GetFileAttributesW((GetHistoryDir() + cand).c_str()) != INVALID_FILE_ATTRIBUTES)
+                return true;
+            for (auto& e : entries) if (e.file == cand) return true;
+            return false;
+        };
+        while (nameTaken(filename)) {
+            filename = base + L"_" + std::to_wstring(suffix++) + L".bin";
+        }
+    }
 
     // Save binary data (atomic write)
     std::wstring filepath = GetHistoryDir() + filename;
@@ -187,9 +214,11 @@ bool HistorySaveSnapshot(const std::wstring& profileName, HistoryAction action,
 
     // Cleanup old entries
     while (entries.size() > MAX_ENTRIES) {
-        // Delete oldest file
-        std::wstring oldFile = GetHistoryDir() + entries.back().file;
-        _wremove(oldFile.c_str());
+        // Delete oldest file (only if the stored name is a safe file name)
+        if (IsSafeHistoryFileName(entries.back().file)) {
+            std::wstring oldFile = GetHistoryDir() + entries.back().file;
+            _wremove(oldFile.c_str());
+        }
         entries.pop_back();
     }
 
@@ -201,11 +230,13 @@ std::vector<HistoryEntry> HistoryGetEntries() {
 }
 
 bool HistoryLoadEntry(const std::wstring& filename, std::vector<unsigned char>& data) {
+    if (!IsSafeHistoryFileName(filename)) return false;
     std::wstring filepath = GetHistoryDir() + filename;
     std::ifstream file(filepath.c_str(), std::ios::binary | std::ios::ate);
     if (!file) return false;
 
     auto size = file.tellg();
+    if (size < 0 || size > 64 * 1024 * 1024) return false;
     file.seekg(0, std::ios::beg);
     data.resize((size_t)size);
     file.read(reinterpret_cast<char*>(data.data()), size);
@@ -213,6 +244,12 @@ bool HistoryLoadEntry(const std::wstring& filename, std::vector<unsigned char>& 
 }
 
 bool HistoryRestore(const std::wstring& filename, const std::wstring& profileName) {
+    // Restoring a legacy-named profile must keep working; reject only
+    // names that could escape the profiles directory.
+    if (profileName.empty() || profileName == L"." || profileName == L".." ||
+        profileName.find(L'\\') != std::wstring::npos ||
+        profileName.find(L'/') != std::wstring::npos ||
+        profileName.find(L':') != std::wstring::npos) return false;
     std::vector<unsigned char> data;
     if (!HistoryLoadEntry(filename, data)) return false;
 
@@ -239,8 +276,10 @@ void HistoryRemoveEntry(const std::wstring& id) {
     auto entries = LoadMetadata();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->id == id) {
-            std::wstring filepath = GetHistoryDir() + it->file;
-            _wremove(filepath.c_str());
+            if (IsSafeHistoryFileName(it->file)) {
+                std::wstring filepath = GetHistoryDir() + it->file;
+                _wremove(filepath.c_str());
+            }
             entries.erase(it);
             break;
         }
@@ -251,8 +290,10 @@ void HistoryRemoveEntry(const std::wstring& id) {
 void HistoryCleanup() {
     auto entries = LoadMetadata();
     while (entries.size() > MAX_ENTRIES) {
-        std::wstring filepath = GetHistoryDir() + entries.back().file;
-        _wremove(filepath.c_str());
+        if (IsSafeHistoryFileName(entries.back().file)) {
+            std::wstring filepath = GetHistoryDir() + entries.back().file;
+            _wremove(filepath.c_str());
+        }
         entries.pop_back();
     }
     SaveMetadata(entries);

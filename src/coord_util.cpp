@@ -1,6 +1,7 @@
 #include "coord_util.h"
 #include <cmath>
 #include <cstdlib>
+#include <cwctype>
 
 POINT CoordDisplayToUI(double scale, int offsetX, int offsetY,
                        LONG minX, LONG minY, LONG dx, LONG dy) {
@@ -13,6 +14,11 @@ POINT CoordDisplayToUI(double scale, int offsetX, int offsetY,
 POINT CoordUIToDisplay(double scale, int offsetX, int offsetY,
                        LONG minX, LONG minY, int ux, int uy) {
     POINT p;
+    if (scale == 0.0 || !std::isfinite(scale)) {
+        p.x = minX;
+        p.y = minY;
+        return p;
+    }
     p.x = (LONG)((ux - offsetX) / scale) + minX;
     p.y = (LONG)((uy - offsetY) / scale) + minY;
     return p;
@@ -40,20 +46,26 @@ void SnapGaps(std::vector<MonitorPos>& monitors, int threshold) {
             if (monitors[i].width == 0) continue;
             for (size_t j = 0; j < monitors.size(); j++) {
                 if (i == j || monitors[j].width == 0) continue;
+                // Overlap on the other axis is required, otherwise monitors
+                // in a different row/column would be dragged into alignment.
+                bool overlapX = monitors[i].x < monitors[j].x + monitors[j].width &&
+                                monitors[j].x < monitors[i].x + monitors[i].width;
+                bool overlapY = monitors[i].y < monitors[j].y + monitors[j].height &&
+                                monitors[j].y < monitors[i].y + monitors[i].height;
                 // Snap i's top to j's bottom
-                if (std::abs(monitors[i].y - (monitors[j].y + monitors[j].height)) <= threshold) {
+                if (overlapX && std::abs((long long)monitors[i].y - ((long long)monitors[j].y + monitors[j].height)) <= threshold) {
                     monitors[i].y = monitors[j].y + monitors[j].height;
                 }
                 // Snap i's bottom to j's top
-                if (std::abs((monitors[i].y + monitors[i].height) - monitors[j].y) <= threshold) {
+                if (overlapX && std::abs(((long long)monitors[i].y + monitors[i].height) - monitors[j].y) <= threshold) {
                     monitors[i].y = monitors[j].y - monitors[i].height;
                 }
                 // Snap i's left to j's right
-                if (std::abs(monitors[i].x - (monitors[j].x + monitors[j].width)) <= threshold) {
+                if (overlapY && std::abs((long long)monitors[i].x - ((long long)monitors[j].x + monitors[j].width)) <= threshold) {
                     monitors[i].x = monitors[j].x + monitors[j].width;
                 }
                 // Snap i's right to j's left
-                if (std::abs((monitors[i].x + monitors[i].width) - monitors[j].x) <= threshold) {
+                if (overlapY && std::abs(((long long)monitors[i].x + monitors[i].width) - monitors[j].x) <= threshold) {
                     monitors[i].x = monitors[j].x - monitors[i].width;
                 }
             }
@@ -87,6 +99,32 @@ void EnsurePrimaryDisplay(std::vector<MonitorPos>& monitors) {
 bool IsValidProfileName(const std::wstring& name) {
     if (name.empty()) return false;
     if (name[0] == L'_') return false;
+    if (name.size() > 100) return false;
+    if (name == L"." || name == L"..") return false;
+    // Trailing dot/space are stripped by Win32 and would collide with the
+    // name without them.
+    if (name.back() == L'.' || name.back() == L' ') return false;
+    for (wchar_t c : name) {
+        if (c < 0x20) return false;
+        switch (c) {
+        case L'\\': case L'/': case L':': case L'*': case L'?':
+        case L'"': case L'<': case L'>': case L'|':
+            return false;
+        default:
+            break;
+        }
+    }
+    // Windows reserved device names (optionally followed by an extension)
+    std::wstring base = name.substr(0, name.find(L'.'));
+    for (auto& c : base) c = (wchar_t)towupper(c);
+    static const wchar_t* reserved[] = {
+        L"CON", L"PRN", L"AUX", L"NUL",
+        L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7", L"COM8", L"COM9",
+        L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9",
+    };
+    for (auto* r : reserved) {
+        if (base == r) return false;
+    }
     return true;
 }
 
@@ -98,11 +136,15 @@ bool HasPathSeparator(const std::wstring& path) {
 int CountAvailableDisplays(const std::vector<DisplayId>& profileDisplays,
                            const std::vector<DisplayId>& currentDisplays) {
     int count = 0;
+    std::vector<bool> used(currentDisplays.size(), false);
     for (auto& pd : profileDisplays) {
-        for (auto& cd : currentDisplays) {
+        for (size_t k = 0; k < currentDisplays.size(); k++) {
+            if (used[k]) continue;
+            auto& cd = currentDisplays[k];
             if (cd.friendlyName != pd.friendlyName) continue;
             if (cd.width > 0 && cd.height > 0 &&
                 (cd.width != pd.width || cd.height != pd.height)) continue;
+            used[k] = true;
             count++;
             break;
         }

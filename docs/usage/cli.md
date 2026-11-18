@@ -42,7 +42,15 @@ display_toggle.exe load my_setup
 
 ### disable \<target\>
 
-Disable a display by partial match of Friendly Name.
+Disable a display by partial match of Friendly Name. If the partial match
+hits more than one active display, the command fails instead of picking
+one. Disabling the only active display is refused. An empty target is
+rejected.
+
+Profile names must not contain path separators or `:` `*` `?` `"` `<` `>`
+`|`, must not end with a dot or space, and must not be a Windows reserved
+device name (CON, NUL, COM1, ...). A name is never treated as a file path.
+See the root README for exit codes and troubleshooting.
 
 ```
 display_toggle.exe disable LG

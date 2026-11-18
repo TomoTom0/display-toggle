@@ -197,3 +197,13 @@ struct EditorState {
 - `SetDisplayConfig()`: Apply時の実際のディスプレイ適用
 - `QueryDisplayConfig(QDC_ALL_PATHS, ...)`: 全ディスプレイ取得
 - `DisplayConfigGetDeviceInfo()`: friendlyName取得
+
+## 実装との差異（2026-11 確認）
+
+設計と現行実装が異なる点。実装側が現行仕様である。
+
+- 編集対象は「現在の物理構成」ではなく、選択した保存済みプロファイルのデータである。
+- Disable 時、`sourceInfo.modeInfoIdx` は位置保持のため INVALID にせず保持する。
+- ウィンドウサイズは 600x450 ではなく `Dpi(600), Dpi(500)`。
+- Apply のフラグには `SDC_SAVE_TO_DATABASE` が含まれ、適用結果は永続化される。
+- 「重なったら Save 時に警告」「モニター1枚のみならメッセージ表示」は未実装。

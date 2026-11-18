@@ -134,3 +134,8 @@ SetDisplayConfig(
 - **QDC_ALL_PATHS**: active+inactiveの全pathを取得。inactive pathは`sourceInfo.modeInfoIdx`がINVALID
 - **Enable/Disable**: `DISPLAYCONFIG_PATH_ACTIVE`フラグの切替で制御。disable時はmodeInfoIdxをINVALIDにする必要があるが、エディタ内では位置保持のためINVALIDにしない設計
 - **座標変換**: `DisplayToUI`/`UIToDisplay`でディスプレイ座標とUI座標を相互変換。スケール・オフセットは描画時に計算
+
+
+## 追記（2026-11）
+
+`LoadProfile` は現在 `QDC_ALL_PATHS` を使用する。本文中の `QDC_ONLY_ACTIVE_PATHS` 前提の記述は移行前の記録である。また、取得は `QueryAllPaths` ヘルパー経由で、構成変更時の `ERROR_INSUFFICIENT_BUFFER` に備えてリトライする。
