@@ -58,7 +58,7 @@ Details ラベルの右に配置:
 | Copy | 選択中プロファイルを別名でコピー |
 | Rename | 選択中プロファイルの名前を変更 |
 | Delete | 選択中プロファイルを削除（Historyに記録） |
-| Load (ignore display name) | ディスプレイ名の一致を無視して強制的にLoad |
+| Load (ignore display name) | 現在は通常の Load と同じ処理であり、名前の一致を無視する専用処理は未実装 |
 
 present選択時はEdit無効化。
 

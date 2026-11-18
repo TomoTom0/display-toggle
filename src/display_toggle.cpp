@@ -27,11 +27,46 @@ std::wstring GetDataDir() {
     return dataDir;
 }
 
+// A name that could escape the profiles directory: contains a path
+// separator, a drive/volume colon, or is a dot component. Used as the
+// sink-level defence in GetProfilePath and to grandfather legacy profile
+// names (created before IsValidProfileName was enforced) for read/delete.
+static bool HasTraversalRisk(const std::wstring& name) {
+    if (name.empty()) return true;
+    if (name == L"." || name == L"..") return true;
+    return name.find(L'\\') != std::wstring::npos ||
+           name.find(L'/') != std::wstring::npos ||
+           name.find(L':') != std::wstring::npos;
+}
+
 std::wstring GetProfilePath(const std::wstring& name) {
-    if (HasPathSeparator(name)) {
-        return name;
-    }
+    // A profile name is never a path. Traversal-risk names yield an empty
+    // path, which every caller already handles as "not found"/failure.
+    if (HasTraversalRisk(name)) return L"";
     return GetDataDir() + L"profiles\\" + name + L".bin";
+}
+
+// Query the full display configuration, retrying while the configuration
+// changes between GetDisplayConfigBufferSizes and QueryDisplayConfig
+// (ERROR_INSUFFICIENT_BUFFER). Returns false after 5 attempts.
+static bool QueryAllPaths(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                          std::vector<DISPLAYCONFIG_MODE_INFO>& modes) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+        UINT32 pathCount = 0, modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+            return false;
+        paths.assign(pathCount, DISPLAYCONFIG_PATH_INFO{});
+        modes.assign(modeCount, DISPLAYCONFIG_MODE_INFO{});
+        LONG r = QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, paths.data(),
+                                    &modeCount, modes.data(), nullptr);
+        if (r == ERROR_SUCCESS) {
+            paths.resize(pathCount);
+            modes.resize(modeCount);
+            return true;
+        }
+        if (r != ERROR_INSUFFICIENT_BUFFER) return false;
+    }
+    return false;
 }
 
 bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
@@ -39,7 +74,7 @@ bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                       const std::wstring& filepath,
                       const std::vector<std::wstring>& names) {
     // Write to temp file first, then rename for atomic save
-    std::wstring tmpPath = filepath + L".tmp";
+    std::wstring tmpPath = filepath + L".tmp." + std::to_wstring(GetCurrentProcessId());
     std::ofstream file(tmpPath.c_str(), std::ios::binary);
     if (!file) {
         std::wcout << L"Failed to open file: " << tmpPath << std::endl;
@@ -70,6 +105,10 @@ bool SaveCurrentState(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
         return false;
     }
     file.close();
+    if (file.fail()) {
+        _wremove(tmpPath.c_str());
+        return false;
+    }
 
     if (!MoveFileExW(tmpPath.c_str(), filepath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         _wremove(tmpPath.c_str());
@@ -82,33 +121,44 @@ bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                     std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
                     const std::wstring& filepath,
                     std::vector<std::wstring>* names) {
-    std::ifstream file(filepath.c_str(), std::ios::binary);
+    std::ifstream file(filepath.c_str(), std::ios::binary | std::ios::ate);
     if (!file) return false;
+    std::streamoff fileSize = file.tellg();
+    if (fileSize < 0) return false;
+    file.seekg(0, std::ios::beg);
 
-    size_t pathCount, modeCount;
+    size_t pathCount = 0, modeCount = 0;
     file.read(reinterpret_cast<char*>(&pathCount), sizeof(pathCount));
     file.read(reinterpret_cast<char*>(&modeCount), sizeof(modeCount));
     if (!file) return false;
+
+    // Sanity bounds: a real configuration has a handful of paths/modes.
+    // Without these, a corrupt file makes resize() throw or allocate
+    // gigabytes (there is no try/catch in main).
+    const size_t kMaxPaths = 64;
+    const size_t kMaxModes = 256;
+    if (pathCount > kMaxPaths || modeCount > kMaxModes) return false;
+    std::streamoff minSize = (std::streamoff)(sizeof(size_t) * 2
+        + pathCount * sizeof(DISPLAYCONFIG_PATH_INFO)
+        + modeCount * sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (fileSize < minSize) return false;
 
     // Read friendly names
     size_t nameCount = 0;
     auto nameCountPos = file.tellg();
     file.read(reinterpret_cast<char*>(&nameCount), sizeof(nameCount));
+    if (!file) return false;
 
     if (names) names->clear();
 
     // nameCount > pathCount means old format (no names section)
-    // Old format: pathCount, modeCount, paths[], modes[]
-    // New format: pathCount, modeCount, nameCount, names[], paths[], modes[]
     if (nameCount > pathCount) {
-        // Old format - no names, seek back
         file.seekg(nameCountPos);
     } else {
         for (size_t i = 0; i < nameCount; i++) {
             size_t len = 0;
             file.read(reinterpret_cast<char*>(&len), sizeof(len));
             if (!file || len > 256) {
-                // Corrupted name data, treat as old format
                 file.clear();
                 file.seekg(nameCountPos);
                 if (names) names->clear();
@@ -116,33 +166,41 @@ bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
             }
             std::wstring ws(len, L'\0');
             file.read(reinterpret_cast<char*>(&ws[0]), len * sizeof(wchar_t));
+            if (!file) return false;
             if (names) names->push_back(ws);
         }
     }
 
-    paths.resize(pathCount);
-    modes.resize(modeCount);
+    try {
+        paths.resize(pathCount);
+        modes.resize(modeCount);
+    } catch (...) {
+        return false;
+    }
     file.read(reinterpret_cast<char*>(paths.data()), pathCount * sizeof(DISPLAYCONFIG_PATH_INFO));
     file.read(reinterpret_cast<char*>(modes.data()), modeCount * sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (!file) return false;
 
-    return file.good();
+    // Range-check positions/sizes so later coordinate math cannot overflow.
+    for (auto& m : modes) {
+        if (m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            if (m.sourceMode.width > 32768 || m.sourceMode.height > 32768) return false;
+            if (m.sourceMode.position.x < -65536 || m.sourceMode.position.x > 65536 ||
+                m.sourceMode.position.y < -65536 || m.sourceMode.position.y > 65536) return false;
+        }
+    }
+    return true;
 }
 
 int ListDisplays() {
-    UINT32 pathCount, modeCount;
-
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
-        std::wcout << L"GetDisplayConfigBufferSizes failed." << std::endl;
-        return 1;
-    }
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-
-    if (QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    if (!QueryAllPaths(paths, modes)) {
         std::wcout << L"QueryDisplayConfig failed." << std::endl;
         return 1;
     }
+    UINT32 pathCount = (UINT32)paths.size();
+    UINT32 modeCount = (UINT32)modes.size();
 
     std::wcout << L"Active Displays:" << std::endl;
     std::wcout << L"==========================================" << std::endl;
@@ -234,23 +292,17 @@ int ListProfiles() {
 }
 
 int SaveProfile(const std::wstring& name) {
-    UINT32 pathCount, modeCount;
-
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
-        std::wcout << L"GetDisplayConfigBufferSizes failed." << std::endl;
+    if (!IsValidProfileName(name)) {
+        std::wcout << L"Invalid profile name: " << name << std::endl;
         return 1;
     }
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> allPaths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> allModes(modeCount);
-
-    if (QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, allPaths.data(), &modeCount, allModes.data(), nullptr) != ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
+    if (!QueryAllPaths(allPaths, allModes)) {
         std::wcout << L"QueryDisplayConfig failed." << std::endl;
         return 1;
     }
-    allPaths.resize(pathCount);
-    allModes.resize(modeCount);
-
+    UINT32 modeCount = (UINT32)allModes.size();
     std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
     std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
 
@@ -327,6 +379,13 @@ int SaveProfile(const std::wstring& name) {
 }
 
 int LoadProfile(const std::wstring& name) {
+    // Legacy profiles created before name validation was enforced must
+    // stay loadable; only traversal-risk names are rejected here. Saving
+    // under a new name remains strict (SaveProfile).
+    if (HasTraversalRisk(name)) {
+        std::wcout << L"Invalid profile name: " << name << std::endl;
+        return -1;
+    }
     std::wstring filepath = GetProfilePath(name);
     std::vector<DISPLAYCONFIG_PATH_INFO> savedPaths;
     std::vector<DISPLAYCONFIG_MODE_INFO> savedModes;
@@ -340,18 +399,13 @@ int LoadProfile(const std::wstring& name) {
     std::wcout << L"Loading profile '" << name << L"' (" << savedPaths.size() << L" paths, " << savedModes.size() << L" modes)..." << std::endl;
 
     // Get current display configuration to find current adapter IDs
-    UINT32 curPathCount, curModeCount;
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &curPathCount, &curModeCount) != ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> curPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> curModes;
+    if (!QueryAllPaths(curPaths, curModes)) {
         return -2;
     }
-    std::vector<DISPLAYCONFIG_PATH_INFO> curPaths(curPathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> curModes(curModeCount);
-    if (QueryDisplayConfig(QDC_ALL_PATHS, &curPathCount, curPaths.data(),
-                           &curModeCount, curModes.data(), nullptr) != ERROR_SUCCESS) {
-        return -3;
-    }
-    curPaths.resize(curPathCount);
-    curModes.resize(curModeCount);
+    UINT32 curPathCount = (UINT32)curPaths.size();
+    UINT32 curModeCount = (UINT32)curModes.size();
 
     // Get friendly names and build target -> current path map (deduplicated)
     std::vector<std::wstring> curNames(curPathCount);
@@ -417,18 +471,26 @@ int LoadProfile(const std::wstring& name) {
         saved.push_back(sd);
     }
 
-    // Normalize positions
-    std::vector<MonitorPos> positions;
-    for (auto& sd : saved) {
-        positions.push_back({sd.x, sd.y, sd.width, sd.height});
-    }
-    NormalizePositions(positions);
-    SnapGaps(positions);
-    NormalizePositions(positions);
-    EnsurePrimaryDisplay(positions);
-    for (size_t i = 0; i < saved.size() && i < positions.size(); i++) {
-        saved[i].x = positions[i].x;
-        saved[i].y = positions[i].y;
+    // Use the saved positions verbatim. A saved configuration already has
+    // exactly one monitor at (0,0) (the primary). Normalizing/snap-fitting
+    // here destroyed negative-coordinate layouts (monitor left of/above the
+    // primary) and silently moved a different monitor to (0,0).
+    {
+        bool hasOrigin = false;
+        for (auto& sd : saved) {
+            if (sd.width > 0 && sd.x == 0 && sd.y == 0) { hasOrigin = true; break; }
+        }
+        if (!hasOrigin) {
+            // No monitor at the origin (e.g. the primary was disabled in the
+            // profile): shift the whole layout so the first display with a
+            // size becomes the origin, preserving relative positions.
+            for (auto& sd : saved) {
+                if (sd.width == 0) continue;
+                LONG dx = sd.x, dy = sd.y;
+                for (auto& o : saved) { o.x -= dx; o.y -= dy; }
+                break;
+            }
+        }
     }
 
     // Build source ID → GDI device name map for the adapter
@@ -485,9 +547,11 @@ int LoadProfile(const std::wstring& name) {
         UINT32 srcId = curPaths[i].sourceInfo.id;
 
         // Check if this source ID is valid and not used by an active path
+        // or by another inactive target assigned earlier in this scan.
         if (sourceIdToGdiName.find(srcId) != sourceIdToGdiName.end() &&
             usedSourceIds.find(srcId) == usedSourceIds.end()) {
             targetToSourceId[key] = srcId;
+            usedSourceIds.insert(srcId);
         }
     }
 
@@ -501,7 +565,10 @@ int LoadProfile(const std::wstring& name) {
 
         // Find current path by friendly name
         auto nameIt = nameToTarget.find(sd.name);
-        if (nameIt == nameToTarget.end()) continue;
+        if (nameIt == nameToTarget.end()) {
+            std::wcout << L"  Not connected, skipped: " << sd.name << std::endl;
+            continue;
+        }
 
         TargetKey tgtKey = nameIt->second;
         auto pathIt = bestPathForTarget.find(tgtKey);
@@ -520,6 +587,13 @@ int LoadProfile(const std::wstring& name) {
         DISPLAYCONFIG_PATH_INFO path = curPaths[curIdx];
         path.flags = DISPLAYCONFIG_PATH_ACTIVE;
         path.sourceInfo.id = sourceId;
+        // Restore the saved orientation/scaling instead of keeping the
+        // current path's values.
+        if (si < savedPaths.size()) {
+            path.targetInfo.rotation = savedPaths[si].targetInfo.rotation;
+            path.targetInfo.scaling = savedPaths[si].targetInfo.scaling;
+            path.targetInfo.scanLineOrdering = savedPaths[si].targetInfo.scanLineOrdering;
+        }
 
         // Create source mode from profile with current adapter IDs
         DISPLAYCONFIG_MODE_INFO srcMode = {};
@@ -528,6 +602,17 @@ int LoadProfile(const std::wstring& name) {
         srcMode.id = sourceId;
         srcMode.sourceMode.width = (UINT32)sd.width;
         srcMode.sourceMode.height = (UINT32)sd.height;
+        // Preserve the saved pixel format; 0 is not a valid
+        // DISPLAYCONFIG_PIXELFORMAT. Fall back to 32bpp.
+        srcMode.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
+        if (si < savedPaths.size()) {
+            UINT32 savedSrcIdx = savedPaths[si].sourceInfo.modeInfoIdx;
+            if (savedSrcIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && savedSrcIdx < savedModes.size() &&
+                savedModes[savedSrcIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                savedModes[savedSrcIdx].sourceMode.pixelFormat != 0) {
+                srcMode.sourceMode.pixelFormat = savedModes[savedSrcIdx].sourceMode.pixelFormat;
+            }
+        }
         srcMode.sourceMode.position.x = sd.x;
         srcMode.sourceMode.position.y = sd.y;
 
@@ -541,6 +626,7 @@ int LoadProfile(const std::wstring& name) {
             if (savedTgtIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && savedTgtIdx < savedModes.size()) {
                 DISPLAYCONFIG_MODE_INFO tgtMode = savedModes[savedTgtIdx];
                 tgtMode.adapterId = path.targetInfo.adapterId;
+                tgtMode.id = path.targetInfo.id;
                 tgtModeIdx = (UINT32)outModes.size();
                 outModes.push_back(tgtMode);
             }
@@ -562,7 +648,22 @@ int LoadProfile(const std::wstring& name) {
         outPaths.push_back(path);
     }
 
+    if (outPaths.empty()) {
+        std::wcout << L"No saved display matched a connected display; nothing was applied." << std::endl;
+        return -5;
+    }
+
     LONG result = SetDisplayConfig(
+        (UINT32)outPaths.size(), outPaths.data(),
+        (UINT32)outModes.size(), outModes.data(),
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_VALIDATE
+    );
+    if (result != ERROR_SUCCESS) {
+        std::wcout << L"Profile did not validate. Error: " << result << std::endl;
+        return result;
+    }
+
+    result = SetDisplayConfig(
         (UINT32)outPaths.size(), outPaths.data(),
         (UINT32)outModes.size(), outModes.data(),
         SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_APPLY | SDC_SAVE_TO_DATABASE
@@ -614,13 +715,22 @@ int GenerateLaunchers() {
         if (!IsValidProfileName(name)) continue;
 
         // プロファイル名をワイド文字リテラル用に16進エスケープ
+        // A \x escape consumes all following hex digits, so close and
+        // reopen the literal when a hex-digit character follows an escape.
         std::ostringstream nameHexEsc;
         nameHexEsc << "L\"";
+        bool prevWasEscape = false;
         for (wchar_t wc : name) {
+            bool isHexDigit = (wc >= L'0' && wc <= L'9') || (wc >= L'a' && wc <= L'f') || (wc >= L'A' && wc <= L'F');
+            if (prevWasEscape && isHexDigit) {
+                nameHexEsc << "\" L\"";
+            }
             if (wc >= 0x20 && wc < 0x7F && wc != '"' && wc != '\\') {
                 nameHexEsc << static_cast<char>(wc);
+                prevWasEscape = false;
             } else {
                 nameHexEsc << "\\x" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned int>(wc);
+                prevWasEscape = true;
             }
         }
         nameHexEsc << "\"";
@@ -646,11 +756,12 @@ int GenerateLaunchers() {
         src << "    si.dwFlags = STARTF_USESHOWWINDOW;" << std::endl;
         src << "    si.wShowWindow = SW_HIDE;" << std::endl;
         src << "    PROCESS_INFORMATION pi;" << std::endl;
-        src << "    CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, 0, NULL, projectRoot.c_str(), &si, &pi);" << std::endl;
+        src << "    if (!CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, 0, NULL, projectRoot.c_str(), &si, &pi)) return 1;" << std::endl;
         src << "    WaitForSingleObject(pi.hProcess, INFINITE);" << std::endl;
+        src << "    DWORD childExit = 1; GetExitCodeProcess(pi.hProcess, &childExit);" << std::endl;
         src << "    CloseHandle(pi.hProcess);" << std::endl;
         src << "    CloseHandle(pi.hThread);" << std::endl;
-        src << "    return 0;" << std::endl;
+        src << "    return (int)childExit;" << std::endl;
         src << "}" << std::endl;
         src.close();
 
@@ -689,23 +800,33 @@ int GenerateLaunchers() {
 }
 
 int DisableDisplay(const std::wstring& targetPart) {
-    UINT32 allPathCount, allModeCount;
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &allPathCount, &allModeCount) != ERROR_SUCCESS) {
-        std::wcout << L"GetDisplayConfigBufferSizes failed." << std::endl;
+    if (targetPart.empty()) {
+        std::wcout << L"Target display name must not be empty." << std::endl;
         return 1;
     }
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> allPaths(allPathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> allModes(allModeCount);
-
-    if (QueryDisplayConfig(QDC_ALL_PATHS, &allPathCount, allPaths.data(), &allModeCount, allModes.data(), nullptr) != ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
+    if (!QueryAllPaths(allPaths, allModes)) {
         std::wcout << L"QueryDisplayConfig failed." << std::endl;
         return 1;
     }
-    allPaths.resize(allPathCount);
-    allModes.resize(allModeCount);
+    UINT32 allPathCount = (UINT32)allPaths.size();
+    UINT32 allModeCount = (UINT32)allModes.size();
 
+    // Count distinct targets, not paths: QDC_ALL_PATHS can return several
+    // paths for one physical target (clone/duplicate topologies).
     int targetIndex = -1;
+    std::set<TargetKey> activeTargets;
+    for (UINT32 i = 0; i < allPathCount; i++) {
+        if (!(allPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        TargetKey key;
+        key.adapter = ((int64_t)allPaths[i].targetInfo.adapterId.HighPart << 32)
+                      | (uint32_t)allPaths[i].targetInfo.adapterId.LowPart;
+        key.id = allPaths[i].targetInfo.id;
+        activeTargets.insert(key);
+    }
+    int activeCount = (int)activeTargets.size();
+    std::set<TargetKey> matchedTargets;
     for (UINT32 i = 0; i < allPathCount; i++) {
         DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
         targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
@@ -717,8 +838,12 @@ int DisableDisplay(const std::wstring& targetPart) {
             std::wstring friendlyName = targetName.monitorFriendlyDeviceName;
             if (friendlyName.find(targetPart) != std::wstring::npos) {
                 if (allPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) {
-                    targetIndex = i;
-                    break;
+                    TargetKey key;
+                    key.adapter = ((int64_t)allPaths[i].targetInfo.adapterId.HighPart << 32)
+                                  | (uint32_t)allPaths[i].targetInfo.adapterId.LowPart;
+                    key.id = allPaths[i].targetInfo.id;
+                    if (matchedTargets.insert(key).second && targetIndex == -1)
+                        targetIndex = i;
                 }
             }
         }
@@ -728,8 +853,30 @@ int DisableDisplay(const std::wstring& targetPart) {
         std::wcout << L"Target display not found or already inactive." << std::endl;
         return 1;
     }
+    if (matchedTargets.size() > 1) {
+        std::wcout << L"Target matches " << matchedTargets.size()
+                   << L" active displays; use a more specific name." << std::endl;
+        return 1;
+    }
+    if (activeCount <= 1) {
+        std::wcout << L"Refusing to disable the only active display." << std::endl;
+        return 1;
+    }
 
-    allPaths[targetIndex].flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+    {
+        TargetKey targetKey;
+        targetKey.adapter = ((int64_t)allPaths[targetIndex].targetInfo.adapterId.HighPart << 32)
+                            | (uint32_t)allPaths[targetIndex].targetInfo.adapterId.LowPart;
+        targetKey.id = allPaths[targetIndex].targetInfo.id;
+        for (auto& path : allPaths) {
+            TargetKey key;
+            key.adapter = ((int64_t)path.targetInfo.adapterId.HighPart << 32)
+                          | (uint32_t)path.targetInfo.adapterId.LowPart;
+            key.id = path.targetInfo.id;
+            if (key.adapter == targetKey.adapter && key.id == targetKey.id)
+                path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+        }
+    }
 
     LONG result = SetDisplayConfig(
         allPathCount, allPaths.data(),
@@ -818,18 +965,12 @@ std::vector<DisplayInfo> GetProfileDisplayList(const std::wstring& name) {
 std::vector<DisplayInfo> GetCurrentDisplayList() {
     std::vector<DisplayInfo> result;
 
-    UINT32 pathCount, modeCount;
-    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    if (!QueryAllPaths(paths, modes))
         return result;
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-
-    if (QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS)
-        return result;
-
-    paths.resize(pathCount);
-    modes.resize(modeCount);
+    UINT32 pathCount = (UINT32)paths.size();
+    UINT32 modeCount = (UINT32)modes.size();
 
     // Get friendly names and filter phantom paths, deduplicate by target
     std::map<TargetKey, UINT32> targetMap;
@@ -952,6 +1093,7 @@ bool ReadProfileBinary(const std::wstring& name, std::vector<unsigned char>& dat
     std::ifstream file(filepath.c_str(), std::ios::binary | std::ios::ate);
     if (!file) return false;
     auto size = file.tellg();
+    if (size < 0 || size > 64 * 1024 * 1024) return false;
     file.seekg(0, std::ios::beg);
     data.resize((size_t)size);
     file.read(reinterpret_cast<char*>(data.data()), size);
@@ -959,15 +1101,19 @@ bool ReadProfileBinary(const std::wstring& name, std::vector<unsigned char>& dat
 }
 
 int CopyProfile(const std::wstring& srcName, const std::wstring& dstName) {
+    if (!IsValidProfileName(dstName)) return 1;
     std::wstring srcPath = GetProfilePath(srcName);
     std::wstring dstPath = GetProfilePath(dstName);
-    if (!CopyFileW(srcPath.c_str(), dstPath.c_str(), FALSE)) {
+    // Fail if the destination exists, matching RenameProfile; callers that
+    // want an overwrite must snapshot/delete explicitly (history).
+    if (!CopyFileW(srcPath.c_str(), dstPath.c_str(), TRUE)) {
         return 1;
     }
     return 0;
 }
 
 int RenameProfile(const std::wstring& oldName, const std::wstring& newName) {
+    if (!IsValidProfileName(newName)) return 1;
     std::wstring oldPath = GetProfilePath(oldName);
     std::wstring newPath = GetProfilePath(newName);
     if (!MoveFileW(oldPath.c_str(), newPath.c_str())) {
@@ -977,6 +1123,7 @@ int RenameProfile(const std::wstring& oldName, const std::wstring& newName) {
 }
 
 int DeleteProfile(const std::wstring& name) {
+    if (HasTraversalRisk(name)) return 1;
     std::wstring filepath = GetProfilePath(name);
     if (!DeleteFileW(filepath.c_str())) {
         return 1;
