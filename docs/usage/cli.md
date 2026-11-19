@@ -40,6 +40,17 @@ Load and apply a saved profile.
 display_toggle.exe load my_setup
 ```
 
+### primary \<target\>
+
+Make a display the primary (main) display, by partial match of Friendly
+Name. The whole layout shifts so the target sits at (0,0); relative
+positions are unchanged. Ambiguous matches fail like `disable`, and an
+already-primary target is a no-op success.
+
+```
+display_toggle.exe primary VG270
+```
+
 ### disable \<target\>
 
 Disable a display by partial match of Friendly Name. If the partial match

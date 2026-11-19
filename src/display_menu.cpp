@@ -46,6 +46,7 @@
 #define IDC_EDITOR_APPLY      5001
 #define IDC_EDITOR_SAVE       5002
 #define IDC_EDITOR_CANCEL     5003
+#define IDC_EDITOR_SET_MAIN   5004
 
 // Dialog IDs
 #define IDC_EDIT_NAME         3001
@@ -198,6 +199,7 @@ struct EditorState {
 
     // drag state
     int dragIndex = -1;
+    int selectedIndex = -1;
     int dragOffsetX = 0;
     int dragOffsetY = 0;
 };
@@ -385,10 +387,11 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         int mh = (int)(mr.height * state.scale);
 
         bool isDragged = (state.dragIndex == (int)i);
+        bool isSelected = (state.selectedIndex == (int)i);
         bool isPrimary = (mr.x == 0 && mr.y == 0);
         COLORREF bgColor, borderColor;
         int borderWidth;
-        if (isDragged) {
+        if (isDragged || isSelected) {
             bgColor = colors.monitorDragged;
             borderColor = colors.monitorDraggedBorder;
             borderWidth = Dpi(3);
@@ -589,6 +592,7 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // Create buttons
         CreateBtn(hwnd, L"Apply", IDC_EDITOR_APPLY, 0, 0, Dpi(80), Dpi(28));
         CreateBtn(hwnd, L"Save", IDC_EDITOR_SAVE, 0, 0, Dpi(80), Dpi(28));
+        CreateBtn(hwnd, L"Set main", IDC_EDITOR_SET_MAIN, 0, 0, Dpi(80), Dpi(28));
         CreateBtn(hwnd, L"Cancel", IDC_EDITOR_CANCEL, 0, 0, Dpi(80), Dpi(28));
         return 0;
     }
@@ -606,13 +610,14 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         int btnW = Dpi(80);
         int btnH = Dpi(28);
         int gap = Dpi(8);
-        int totalBtnW = btnW * 3 + gap * 2;
+        int totalBtnW = btnW * 4 + gap * 3;
         int startX = (W - totalBtnW) / 2;
         int btnY = H - Dpi(38);
 
         MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_APPLY), startX, btnY, btnW, btnH, TRUE);
         MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_SAVE), startX + btnW + gap, btnY, btnW, btnH, TRUE);
-        MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_CANCEL), startX + (btnW + gap) * 2, btnY, btnW, btnH, TRUE);
+        MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_SET_MAIN), startX + (btnW + gap) * 2, btnY, btnW, btnH, TRUE);
+        MoveWindow(GetDlgItem(hwnd, IDC_EDITOR_CANCEL), startX + (btnW + gap) * 3, btnY, btnW, btnH, TRUE);
 
         InvalidateRect(hwnd, NULL, TRUE);
         return 0;
@@ -645,6 +650,7 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
             if (mx >= tl.x && mx <= tl.x + mw && my >= tl.y && my <= tl.y + mh) {
                 state->dragIndex = i;
+                state->selectedIndex = i;
                 state->dragOffsetX = mx - tl.x;
                 state->dragOffsetY = my - tl.y;
                 SetCapture(hwnd);
@@ -707,6 +713,26 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDC_EDITOR_SET_MAIN: {
+            if (!state || state->selectedIndex < 0 ||
+                state->selectedIndex >= (int)state->monitorRects.size()) break;
+            if (!state->monitorRects[state->selectedIndex].isActive) break;
+            std::vector<MonitorPos> positions;
+            for (auto& mr : state->monitorRects)
+                positions.push_back({ mr.x, mr.y, mr.width, mr.height });
+            MakePrimaryDisplay(positions, (size_t)state->selectedIndex);
+            for (size_t i = 0; i < positions.size(); i++) {
+                state->monitorRects[i].x = positions[i].x;
+                state->monitorRects[i].y = positions[i].y;
+            }
+            // CalcEditorBounds rebuilds monitorRects from paths/modes, so
+            // commit the shifted rects to the modes first or the shift is
+            // discarded.
+            SaveEditorPositionsToModes(*state);
+            CalcEditorBounds(*state);
+            InvalidateRect(hwnd, NULL, TRUE);
+            break;
+        }
         case IDC_EDITOR_APPLY: {
             if (!state) break;
             SaveEditorPositionsToModes(*state);

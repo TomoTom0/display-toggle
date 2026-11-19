@@ -43,6 +43,11 @@ void SnapGaps(std::vector<MonitorPos>& monitors, int threshold = 50);
 // Ensure at least one monitor covers position (0,0) - primary display requirement
 void EnsurePrimaryDisplay(std::vector<MonitorPos>& monitors);
 
+// Shift the whole layout so monitors[index] sits at (0,0), i.e. becomes
+// the primary display. Relative positions are preserved. No-op when the
+// index is out of range or the monitor is already at the origin.
+void MakePrimaryDisplay(std::vector<MonitorPos>& monitors, size_t index);
+
 // Check if profile name is valid (not empty, not starting with '_')
 bool IsValidProfileName(const std::wstring& name);
 

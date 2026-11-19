@@ -114,3 +114,7 @@ Overwritten and deleted profiles are automatically saved as snapshots.
 - モニター描画は `RoundRect` で角丸表示
 - コントロールのボーダーは `WS_BORDER` スタイルを使用（`WS_EX_CLIENTEDGE` から変更）
 - アプリケーションアイコンはリソース `IDI_APP` (101) から読み込み
+
+## メインディスプレイの変更
+
+レイアウト編集画面でモニターをクリックして選び、「Set main」ボタンを押すと、そのモニターが原点 (0,0) に来るよう全体がずれ、Apply でメインディスプレイとして適用されます。CLI では `display_toggle.exe primary <名前の一部>` でも変更できます。

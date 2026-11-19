@@ -28,6 +28,7 @@ display_toggle.exe save my_setup     REM 現在の構成をプロファイルと
 display_toggle.exe load my_setup     REM プロファイルを適用
 display_toggle.exe profiles          REM 保存済みプロファイル一覧
 display_toggle.exe disable LG        REM 名前の一部に一致するディスプレイを無効化（複数一致する場合はエラー）
+display_toggle.exe primary LG        REM 名前の一部に一致するディスプレイをメインディスプレイにする
 display_toggle.exe generate          REM プロファイルごとのランチャー exe を bin\individual\ に生成
 ```
 

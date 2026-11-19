@@ -821,6 +821,97 @@ int GenerateLaunchers() {
     return (count > 0) ? 0 : 1;
 }
 
+int SetPrimaryDisplay(const std::wstring& targetPart) {
+    if (targetPart.empty()) {
+        std::wcout << L"Target display name must not be empty." << std::endl;
+        return 1;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> allPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
+    if (!QueryAllPaths(allPaths, allModes)) {
+        std::wcout << L"QueryDisplayConfig failed." << std::endl;
+        return 1;
+    }
+
+    // Match active targets by friendly name, deduplicated by target
+    // (QDC_ALL_PATHS can return several paths for one target).
+    std::set<TargetKey> matchedTargets;
+    int targetPathIndex = -1;
+    for (UINT32 i = 0; i < (UINT32)allPaths.size(); i++) {
+        if (!(allPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
+        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        targetName.header.size = sizeof(targetName);
+        targetName.header.adapterId = allPaths[i].targetInfo.adapterId;
+        targetName.header.id = allPaths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&targetName.header) != ERROR_SUCCESS) continue;
+        std::wstring friendlyName = targetName.monitorFriendlyDeviceName;
+        if (friendlyName.find(targetPart) == std::wstring::npos) continue;
+        TargetKey key;
+        key.adapter = ((int64_t)allPaths[i].targetInfo.adapterId.HighPart << 32)
+                      | (uint32_t)allPaths[i].targetInfo.adapterId.LowPart;
+        key.id = allPaths[i].targetInfo.id;
+        if (matchedTargets.insert(key).second && targetPathIndex == -1)
+            targetPathIndex = (int)i;
+    }
+    if (targetPathIndex == -1) {
+        std::wcout << L"Target display not found or not active." << std::endl;
+        return 1;
+    }
+    if (matchedTargets.size() > 1) {
+        std::wcout << L"Target matches " << matchedTargets.size()
+                   << L" active displays; use a more specific name." << std::endl;
+        return 1;
+    }
+
+    // The primary display is the one whose source position is (0,0).
+    // Shift every active source mode by the target's position.
+    auto& targetPath = allPaths[targetPathIndex];
+    UINT32 targetModeIdx = targetPath.sourceInfo.modeInfoIdx;
+    if (targetModeIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+        targetModeIdx >= allModes.size() ||
+        allModes[targetModeIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+        std::wcout << L"Target display has no source mode." << std::endl;
+        return 1;
+    }
+    LONG dx = allModes[targetModeIdx].sourceMode.position.x;
+    LONG dy = allModes[targetModeIdx].sourceMode.position.y;
+    if (dx == 0 && dy == 0) {
+        std::wcout << L"Already the primary display." << std::endl;
+        return 0;
+    }
+    std::set<UINT32> shiftedModes;
+    for (auto& path : allPaths) {
+        if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        UINT32 idx = path.sourceInfo.modeInfoIdx;
+        if (idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || idx >= allModes.size())
+            continue;
+        if (allModes[idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            continue;
+        if (!shiftedModes.insert(idx).second) continue;  // clone paths share a mode
+        allModes[idx].sourceMode.position.x -= dx;
+        allModes[idx].sourceMode.position.y -= dy;
+    }
+
+    const UINT flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE;
+    LONG v = SetDisplayConfig((UINT32)allPaths.size(), allPaths.data(),
+                              (UINT32)allModes.size(), allModes.data(),
+                              flags | SDC_VALIDATE);
+    if (v != ERROR_SUCCESS) {
+        std::wcout << L"SetDisplayConfig validate failed. Error: " << v << std::endl;
+        return (int)v;
+    }
+    LONG result = SetDisplayConfig((UINT32)allPaths.size(), allPaths.data(),
+                                   (UINT32)allModes.size(), allModes.data(),
+                                   flags | SDC_APPLY);
+    if (result == ERROR_SUCCESS) {
+        std::wcout << L"Primary display changed." << std::endl;
+        return 0;
+    }
+    std::wcout << L"Failed. Error: " << result << std::endl;
+    return (int)result;
+}
+
 int DisableDisplay(const std::wstring& targetPart) {
     if (targetPart.empty()) {
         std::wcout << L"Target display name must not be empty." << std::endl;
@@ -1164,6 +1255,7 @@ void PrintUsage() {
     std::wcout << L"  save <name>          - Save current config as profile" << std::endl;
     std::wcout << L"  load <name>          - Load and apply a profile" << std::endl;
     std::wcout << L"  disable <target>     - Disable display" << std::endl;
+    std::wcout << L"  primary <target>     - Make display the primary (main) display" << std::endl;
     std::wcout << L"  generate             - Generate launcher exe for each profile in bin/" << std::endl;
     std::wcout << std::endl;
     std::wcout << L"Target: Partial match of Friendly Name (e.g., \"LG\", \"VG270\")" << std::endl;
@@ -1199,6 +1291,13 @@ int main() {
             result = 1;
         } else {
             result = LoadProfile(argv[2]);
+        }
+    } else if (command == L"primary") {
+        if (argc < 3) {
+            std::wcout << L"Error: target required." << std::endl;
+            result = 1;
+        } else {
+            result = SetPrimaryDisplay(argv[2]);
         }
     } else if (command == L"generate") {
         result = GenerateLaunchers();
