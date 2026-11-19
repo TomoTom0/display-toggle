@@ -96,6 +96,22 @@ TEST(profile_header_recognised) {
     ASSERT_TRUE(kProfileFormatVersion == 2);
 }
 
+TEST(make_primary_shifts_layout) {
+    std::vector<MonitorPos> m = { {0, 0, 1920, 1080}, {1920, 0, 1920, 1080}, {-1920, 100, 1920, 1080} };
+    MakePrimaryDisplay(m, 2);
+    ASSERT_EQ(m[2].x, 0); ASSERT_EQ(m[2].y, 0);
+    ASSERT_EQ(m[0].x, 1920); ASSERT_EQ(m[0].y, -100);
+    ASSERT_EQ(m[1].x, 3840); ASSERT_EQ(m[1].y, -100);
+}
+
+TEST(make_primary_noop_cases) {
+    std::vector<MonitorPos> m = { {0, 0, 1920, 1080}, {1920, 0, 1920, 1080} };
+    MakePrimaryDisplay(m, 0);
+    ASSERT_EQ(m[1].x, 1920);
+    MakePrimaryDisplay(m, 5);
+    ASSERT_EQ(m[1].x, 1920);
+}
+
 int main() {
     printf("\n[IsValidProfileName - audit]\n");
     RUN_TEST(valid_name_rejects_separators);
@@ -114,6 +130,10 @@ int main() {
 
     printf("\n[Profile format - audit]\n");
     RUN_TEST(profile_header_recognised);
+
+    printf("\n[MakePrimaryDisplay - feature]\n");
+    RUN_TEST(make_primary_shifts_layout);
+    RUN_TEST(make_primary_noop_cases);
 
     TEST_SUMMARY();
     return g_testsFailed > 0 ? 1 : 0;

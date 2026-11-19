@@ -21,6 +21,7 @@ int SaveProfile(const std::wstring& name);
 int LoadProfile(const std::wstring& name);
 int GenerateLaunchers();
 int DisableDisplay(const std::wstring& targetPart);
+int SetPrimaryDisplay(const std::wstring& targetPart);
 
 struct ProfileInfo {
     std::wstring name;

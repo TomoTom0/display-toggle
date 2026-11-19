@@ -73,6 +73,17 @@ void SnapGaps(std::vector<MonitorPos>& monitors, int threshold) {
     }
 }
 
+void MakePrimaryDisplay(std::vector<MonitorPos>& monitors, size_t index) {
+    if (index >= monitors.size()) return;
+    LONG dx = monitors[index].x;
+    LONG dy = monitors[index].y;
+    if (dx == 0 && dy == 0) return;
+    for (auto& m : monitors) {
+        m.x -= dx;
+        m.y -= dy;
+    }
+}
+
 void EnsurePrimaryDisplay(std::vector<MonitorPos>& monitors) {
     bool hasPrimary = false;
     for (auto& m : monitors) {
