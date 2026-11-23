@@ -360,7 +360,8 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         SetTextColor(hdc, colors.textDim);
         SelectObject(hdc, g_hFont);
 
-        std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        std::wstring name = L"#" + std::to_wstring(i) + L" " +
+            ((i < state.names.size()) ? state.names[i] : L"Unknown");
         RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         RECT nameRc = textRc;
         nameRc.bottom = nameRc.top + (mh / 2);
@@ -416,7 +417,8 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         SetTextColor(hdc, colors.text);
         SelectObject(hdc, g_hFont);
 
-        std::wstring name = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        std::wstring name = L"#" + std::to_wstring(i) + L" " +
+            ((i < state.names.size()) ? state.names[i] : L"Unknown");
         if (isPrimary) name += L" (main)";
         RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         RECT nameRc = textRc;
@@ -914,7 +916,7 @@ static void UpdateDetails() {
     std::wstring text;
     for (size_t i = 0; i < g_currentDisplays.size(); i++) {
         auto& d = g_currentDisplays[i];
-        text += L"- " + d.friendlyName +
+        text += L"#" + std::to_wstring(i) + L" " + d.friendlyName +
             L"  " + std::to_wstring(d.width) + L"x" + std::to_wstring(d.height) +
             L"  (" + std::to_wstring(d.x) + L"," + std::to_wstring(d.y) + L")\r\n";
     }
@@ -1062,11 +1064,19 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
 
     int cornerRadius = Dpi(4);
 
+    int index = 0;
     for (auto& d : g_currentDisplays) {
-        int mx = offX + (int)((d.x - minX) * scale);
-        int my = offY + (int)((d.y - minY) * scale);
         int mw = (int)(d.width * scale);
         int mh = (int)(d.height * scale);
+        int cx = offX + (int)((d.x - minX) * scale) + mw / 2;
+        int cy = offY + (int)((d.y - minY) * scale) + mh / 2;
+        // A strictly proportional box for a much smaller display is too
+        // small to identify. Enforce a minimum size around its centre,
+        // the same compromise the OS display settings make.
+        if (mw < Dpi(84)) mw = Dpi(84);
+        if (mh < Dpi(46)) mh = Dpi(46);
+        int mx = cx - mw / 2;
+        int my = cy - mh / 2;
 
         HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
         HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
@@ -1076,10 +1086,15 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, colors.text);
         SelectObject(hdc, g_hFont);
 
+        // The index matches the order of the Details list below and
+        // stays readable even when the name is ellipsized, so displays
+        // sharing a name can still be told apart.
+        std::wstring label = L"#" + std::to_wstring(index) + L" " + d.friendlyName;
         RECT textRc = { mx, my, mx + mw, my + mh };
         RECT nameRc = textRc;
         nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, d.friendlyName.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        index++;
 
         std::wstring res = std::to_wstring(d.width) + L"x" + std::to_wstring(d.height);
         RECT resRc = textRc;
