@@ -464,10 +464,13 @@ int LoadProfile(const std::wstring& name) {
         }
     }
 
-    // Build name -> current target key map
-    std::map<std::wstring, TargetKey> nameToTarget;
+    // Build name -> current target keys map. Several connected displays
+    // can share one friendly name (e.g. identical monitors); keep every
+    // target for the name so each saved display can be matched to its own
+    // target instead of collapsing them all onto the last one.
+    std::map<std::wstring, std::vector<TargetKey>> nameToTargets;
     for (auto& [key, idx] : bestPathForTarget) {
-        nameToTarget[curNames[idx]] = key;
+        nameToTargets[curNames[idx]].push_back(key);
     }
 
     // Build position list from profile source modes
@@ -581,18 +584,25 @@ int LoadProfile(const std::wstring& name) {
     std::vector<DISPLAYCONFIG_PATH_INFO> outPaths;
     std::vector<DISPLAYCONFIG_MODE_INFO> outModes;
 
+    // Saved displays that share a friendly name are matched to the
+    // current targets of that name one by one, in order.
+    std::map<std::wstring, size_t> nameCursor;
+    std::set<TargetKey> usedTargets;
+
     for (size_t si = 0; si < saved.size(); si++) {
         auto& sd = saved[si];
         if (sd.width == 0) continue;
 
-        // Find current path by friendly name
-        auto nameIt = nameToTarget.find(sd.name);
-        if (nameIt == nameToTarget.end()) {
+        // Find the next unmatched current target with this friendly name
+        auto nameIt = nameToTargets.find(sd.name);
+        size_t& cursor = nameCursor[sd.name];
+        if (nameIt == nameToTargets.end() || cursor >= nameIt->second.size()) {
             std::wcout << L"  Not connected, skipped: " << sd.name << std::endl;
             continue;
         }
 
-        TargetKey tgtKey = nameIt->second;
+        TargetKey tgtKey = nameIt->second[cursor++];
+        if (!usedTargets.insert(tgtKey).second) continue;
         auto pathIt = bestPathForTarget.find(tgtKey);
         if (pathIt == bestPathForTarget.end()) continue;
 
