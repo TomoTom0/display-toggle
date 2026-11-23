@@ -364,12 +364,12 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         RECT nameRc = textRc;
         nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         std::wstring res = std::to_wstring(mr.width) + L"x" + std::to_wstring(mr.height);
         RECT resRc = textRc;
         resRc.top = resRc.top + (mh / 2);
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         SelectObject(hdc, hOldP);
         SelectObject(hdc, hOldB);
@@ -421,12 +421,12 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         RECT nameRc = textRc;
         nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         std::wstring res = std::to_wstring(mr.width) + L"x" + std::to_wstring(mr.height);
         RECT resRc = textRc;
         resRc.top = resRc.top + (mh / 2);
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         SelectObject(hdc, hOldP);
         SelectObject(hdc, hOldB);
@@ -1079,12 +1079,12 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         RECT textRc = { mx, my, mx + mw, my + mh };
         RECT nameRc = textRc;
         nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, d.friendlyName.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, d.friendlyName.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         std::wstring res = std::to_wstring(d.width) + L"x" + std::to_wstring(d.height);
         RECT resRc = textRc;
         resRc.top = resRc.top + (mh / 2);
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         SelectObject(hdc, hOldP);
         SelectObject(hdc, hOldB);
