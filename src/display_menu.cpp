@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include <commctrl.h>
 #include <string>
 #include <vector>
@@ -81,7 +83,6 @@ static HWND g_hBtnAdv;
 static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
-static HWND g_hTitle;
 // The white rounded panel behind the right-hand content, set by
 // WM_SIZE and painted in WM_PAINT.
 static RECT g_panelRect = {};
@@ -90,7 +91,6 @@ static RECT g_panelRect = {};
 static int g_cardItemHeight = 66;
 static HFONT g_hFont;
 static HFONT g_hFontBold;
-static HFONT g_hFontTitle;
 static bool g_nameEditFocused = false;
 
 // One profile-list entry as drawn data: the profile's own saved
@@ -122,13 +122,10 @@ static bool g_isPresentSelected = true;
 static void CreateFonts() {
     HFONT hNew = DpiCreateFont(14, FW_NORMAL);
     HFONT hNewBold = DpiCreateFont(14, FW_BOLD);
-    HFONT hNewTitle = DpiCreateFont(20, FW_NORMAL);
     if (g_hFont) DeleteObject(g_hFont);
     if (g_hFontBold) DeleteObject(g_hFontBold);
-    if (g_hFontTitle) DeleteObject(g_hFontTitle);
     g_hFont = hNew;
     g_hFontBold = hNewBold;
-    g_hFontTitle = hNewTitle;
 }
 
 static void SetFont(HWND hwnd) {
@@ -151,7 +148,6 @@ static void ReapplyFonts() {
     if (g_hBtnMin) SendMessageW(g_hBtnMin, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnMax) SendMessageW(g_hBtnMax, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnClose) SendMessageW(g_hBtnClose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hTitle) SendMessageW(g_hTitle, WM_SETFONT, (WPARAM)g_hFontTitle, TRUE);
     if (g_hStatus) SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
@@ -196,35 +192,181 @@ static COLORREF BlendColor(COLORREF a, COLORREF b, double t) {
                (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t));
 }
 
-// A fake soft shadow for a rounded element: three copies of its
-// silhouette in shades stepped down from the ground colour, each
-// offset one step less, so the edge falls off the way a blurred
-// shadow does instead of ending in a hard outline. GDI has no
-// blur; this is the approximation the design sample's softness
-// is matched with.
-static void DrawSoftShadow(HDC hdc, const RECT& rc, int radius, COLORREF ground) {
-    const double steps[3] = { 0.05, 0.10, 0.16 };
-    for (int i = 0; i < 3; i++) {
+// --- Direct2D / DirectWrite rendering foundation ---
+// The main window's own surfaces (the panel, the profile cards,
+// the layout tiles, the owner-drawn buttons, the header title,
+// the status line) render through Direct2D and DirectWrite
+// rather than GDI: geometry is anti-aliased, shadows are
+// alpha-blended layers, and text is DirectWrite's, in Segoe UI
+// Variable. The standard controls (details list, tab control,
+// dialogs, the editor's own frame) keep their native rendering.
+// Coordinates are physical pixels throughout the app's layout,
+// so the render target is held at 96 DPI: one unit is one pixel.
+
+static ID2D1Factory* g_d2dFactory = nullptr;
+static IDWriteFactory* g_dwFactory = nullptr;
+static ID2D1DCRenderTarget* g_dcRT = nullptr;
+static IDWriteInlineObject* g_ellipsisSign = nullptr;
+
+static bool D2DEnsure() {
+    if (g_dcRT) return true;
+    if (!g_d2dFactory &&
+        FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2dFactory)))
+        return false;
+    if (!g_dwFactory &&
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+               __uuidof(IDWriteFactory),
+               reinterpret_cast<IUnknown**>(&g_dwFactory))))
+        return false;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
+    if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_dcRT)))
+        return false;
+    return true;
+}
+
+// Binds the shared DC render target to hdc and begins a drawing
+// batch. bindRect must be anchored at (0,0) and cover the area
+// being drawn; drawing coordinates are the DC's own. Returns
+// nullptr when Direct2D is unavailable - callers then skip their
+// custom painting (the surfaces are decorative, never fatal).
+static ID2D1RenderTarget* D2DBegin(HDC hdc, const RECT& bindRect) {
+    if (!D2DEnsure()) return nullptr;
+    if (FAILED(g_dcRT->BindDC(hdc, &bindRect))) return nullptr;
+    g_dcRT->BeginDraw();
+    g_dcRT->SetTransform(D2D1::Matrix3x2F::Identity());
+    return g_dcRT;
+}
+
+static void D2DEnd() {
+    if (g_dcRT) g_dcRT->EndDraw();
+}
+
+static inline D2D1_RECT_F D2DRect(const RECT& rc) {
+    return D2D1::RectF((float)rc.left, (float)rc.top,
+                       (float)rc.right, (float)rc.bottom);
+}
+
+static inline D2D1_COLOR_F D2DColor(COLORREF c, float alpha = 1.0f) {
+    return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f,
+                        GetBValue(c) / 255.0f, alpha);
+}
+
+static ID2D1SolidColorBrush* D2DBrush(ID2D1RenderTarget* rt, COLORREF c,
+                                      float a = 1.0f) {
+    ID2D1SolidColorBrush* br = nullptr;
+    rt->CreateSolidColorBrush(D2DColor(c, a), &br);
+    return br;
+}
+
+static void D2DFillRounded(ID2D1RenderTarget* rt, const RECT& rc, float radius,
+                           COLORREF c, float a = 1.0f) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2DRect(rc), radius, radius), br);
+    br->Release();
+}
+
+static void D2DStrokeRounded(ID2D1RenderTarget* rt, const RECT& rc, float radius,
+                             COLORREF c, float width, float a = 1.0f,
+                             ID2D1StrokeStyle* style = nullptr) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2DRect(rc), radius, radius),
+                             br, width, style);
+    br->Release();
+}
+
+static void D2DFillRectC(ID2D1RenderTarget* rt, const RECT& rc, COLORREF c,
+                         float a = 1.0f) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->FillRectangle(D2DRect(rc), br);
+    br->Release();
+}
+
+static void D2DFillEllipse(ID2D1RenderTarget* rt, const RECT& rc, COLORREF c,
+                           float a = 1.0f) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    D2D1_ELLIPSE el = D2D1::Ellipse(
+        D2D1::Point2F((rc.left + rc.right) / 2.0f, (rc.top + rc.bottom) / 2.0f),
+        (rc.right - rc.left) / 2.0f, (rc.bottom - rc.top) / 2.0f);
+    rt->FillEllipse(el, br);
+    br->Release();
+}
+
+// A soft shadow: alpha-black silhouettes at growing offsets.
+// Over any ground colour the layers accumulate into a blurred
+// falloff - the thing GDI's hard-edged shade steps could not do.
+static void D2DShadow(ID2D1RenderTarget* rt, const RECT& rc, float radius) {
+    for (int i = 6; i >= 1; i--) {
         RECT sr = rc;
-        OffsetRect(&sr, 0, Dpi(3 - i));
-        COLORREF shade = BlendColor(ground, RGB(0, 0, 0), steps[i]);
-        HBRUSH hBr = CreateSolidBrush(shade);
-        HPEN hPen = CreatePen(PS_SOLID, 1, shade);
-        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hBr);
-        HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-        RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, radius, radius);
-        SelectObject(hdc, hOldP);
-        SelectObject(hdc, hOldB);
-        DeleteObject(hPen);
-        DeleteObject(hBr);
+        OffsetRect(&sr, 0, Dpi(i));
+        D2DFillRounded(rt, sr, radius, RGB(0, 0, 0), 0.028f);
     }
+}
+
+// A DirectWrite text format. Sizes are pixels (the render target
+// runs at 96 DPI). Names get character ellipsis trimming, the
+// DirectWrite counterpart of the GDI DT_END_ELLIPSIS the layout
+// was built around. The caller releases the format.
+static IDWriteTextFormat* D2DTextFormat(
+        float sizePx, DWRITE_FONT_WEIGHT weight,
+        const wchar_t* family = L"Segoe UI Variable Text") {
+    if (!D2DEnsure()) return nullptr;
+    IDWriteTextFormat* fmt = nullptr;
+    if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            sizePx, L"", &fmt)))
+        return nullptr;
+    if (!g_ellipsisSign)
+        g_dwFactory->CreateEllipsisTrimmingSign(fmt, &g_ellipsisSign);
+    if (g_ellipsisSign) {
+        DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        fmt->SetTrimming(&trim, g_ellipsisSign);
+    }
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    return fmt;
+}
+
+static void D2DDrawText(ID2D1RenderTarget* rt, const std::wstring& text,
+                        const RECT& rc, IDWriteTextFormat* fmt, COLORREF c,
+                        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        float a = 1.0f) {
+    if (!fmt) return;
+    fmt->SetTextAlignment(align);
+    fmt->SetParagraphAlignment(valign);
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->DrawText(text.c_str(), (UINT32)text.size(), fmt, D2DRect(rc), br,
+                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    br->Release();
+}
+
+static float D2DMeasureText(IDWriteTextFormat* fmt, const std::wstring& s) {
+    if (!fmt || !g_dwFactory) return 0;
+    IDWriteTextLayout* layout = nullptr;
+    if (FAILED(g_dwFactory->CreateTextLayout(s.c_str(), (UINT32)s.size(), fmt,
+                                             100000.0f, 100000.0f, &layout)))
+        return 0;
+    DWRITE_TEXT_METRICS m = {};
+    layout->GetMetrics(&m);
+    layout->Release();
+    return m.width;
 }
 
 // Draws one owner-drawn main-window button into the DRAWITEMSTRUCT.
 static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     const auto& colors = ThemeGetColors();
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
+    ID2D1RenderTarget* rt = D2DBegin(dis->hDC, rc);
+    if (!rt) return;
     int id = (int)dis->CtlID;
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
@@ -258,30 +400,25 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         txt = colors.text;
         edge = colors.controlBorder;
     }
-    int radius = chrome ? Dpi(6) : (rc.bottom - rc.top);
-    if (!chrome) DrawSoftShadow(hdc, rc, radius, colors.controlBg);
-    HBRUSH hFill = CreateSolidBrush(fill);
-    HPEN hPen = CreatePen(PS_SOLID, 1, edge);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hPen);
-    DeleteObject(hFill);
+    float radius = chrome ? (float)Dpi(6) : (float)(rc.bottom - rc.top);
+    if (!chrome) D2DShadow(rt, rc, radius);
+    D2DFillRounded(rt, rc, radius, fill);
+    if (!chrome) D2DStrokeRounded(rt, rc, radius, edge, 1.0f);
     if (focused && !disabled) {
         RECT frc = rc;
         InflateRect(&frc, -Dpi(2), -Dpi(2));
-        HPEN hFPen = CreatePen(PS_DOT, 1, txt);
-        HBRUSH hOldB2 = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        HPEN hOldP2 = (HPEN)SelectObject(hdc, hFPen);
-        RoundRect(hdc, frc.left, frc.top, frc.right, frc.bottom, radius, radius);
-        SelectObject(hdc, hOldP2);
-        SelectObject(hdc, hOldB2);
-        DeleteObject(hFPen);
+        ID2D1StrokeStyle* dash = nullptr;
+        g_d2dFactory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.0f,
+                D2D1_DASH_STYLE_DASH, 0.0f),
+            nullptr, 0, &dash);
+        D2DStrokeRounded(rt, frc, radius, txt, 1.0f, 1.0f, dash);
+        if (dash) dash->Release();
     }
 
-    // Label text from the window caption.
+    // Label text from the window caption; the glyph and label are
+    // measured with DirectWrite and centred as one group.
     wchar_t label[64] = {};
     GetWindowTextW(dis->hwndItem, label, 64);
     bool hasLabel = label[0] != L'\0';
@@ -290,52 +427,35 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     const wchar_t* glyph = ButtonGlyph(id);
     if (id == IDC_BTN_MAX && g_hMainWnd && IsZoomed(g_hMainWnd))
         glyph = L"\uE923";  // ChromeRestore
-    HFONT hIconFont = nullptr;
-    SIZE glyphSz = {};
+    IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(12),
+        DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+    IDWriteTextFormat* labelFmt = D2DTextFormat((float)Dpi(14),
+        DWRITE_FONT_WEIGHT_NORMAL);
+    float glyphW = glyph ? D2DMeasureText(iconFmt, std::wstring(glyph, 1)) : 0;
+    float textW = hasLabel ? D2DMeasureText(labelFmt, label) : 0;
+    float chevW = chevron ? (float)Dpi(12) : 0;
+    float gap = (glyph && hasLabel) ? (float)Dpi(5) : 0;
+    float totalW = glyphW + gap + textW + chevW;
+    float x = rc.left + ((rc.right - rc.left) - totalW) / 2.0f;
     if (glyph) {
-        hIconFont = CreateFontW(-Dpi(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                                FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                DEFAULT_PITCH, L"Segoe Fluent Icons");
-        HFONT hOldF = (HFONT)SelectObject(hdc, hIconFont);
-        GetTextExtentPoint32W(hdc, glyph, 1, &glyphSz);
-        SelectObject(hdc, hOldF);
-    }
-    SIZE textSz = {};
-    if (hasLabel) {
-        HFONT hOldF = (HFONT)SelectObject(hdc, g_hFont);
-        GetTextExtentPoint32W(hdc, label, (int)wcslen(label), &textSz);
-        SelectObject(hdc, hOldF);
-    }
-    int chevW = chevron ? Dpi(12) : 0;
-    int gap = (glyph && hasLabel) ? Dpi(5) : 0;
-    int totalW = (glyph ? glyphSz.cx : 0) + gap + textSz.cx + chevW;
-    int x = rc.left + ((rc.right - rc.left) - totalW) / 2;
-    int cy = (rc.top + rc.bottom) / 2;
-
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, txt);
-    if (glyph) {
-        HFONT hOldF = (HFONT)SelectObject(hdc, hIconFont);
-        RECT grc = { x, cy - glyphSz.cy / 2, x + glyphSz.cx + Dpi(2), cy + glyphSz.cy / 2 + Dpi(2) };
-        DrawTextW(hdc, glyph, 1, &grc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, hOldF);
-        x += glyphSz.cx + gap;
+        RECT grc = { (LONG)x, rc.top, (LONG)(x + glyphW + Dpi(2)), rc.bottom };
+        D2DDrawText(rt, std::wstring(glyph, 1), grc, iconFmt, txt,
+                    DWRITE_TEXT_ALIGNMENT_LEADING);
+        x += glyphW + gap;
     }
     if (hasLabel) {
-        HFONT hOldF = (HFONT)SelectObject(hdc, g_hFont);
-        RECT trc = { x, rc.top, x + textSz.cx + Dpi(2), rc.bottom };
-        DrawTextW(hdc, label, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, hOldF);
-        x += textSz.cx;
+        RECT trc = { (LONG)x, rc.top, (LONG)(x + textW + Dpi(2)), rc.bottom };
+        D2DDrawText(rt, label, trc, labelFmt, txt, DWRITE_TEXT_ALIGNMENT_LEADING);
+        x += textW;
     }
-    if (chevron && hIconFont) {
-        HFONT hOldF = (HFONT)SelectObject(hdc, hIconFont);
-        RECT crc = { x + Dpi(2), rc.top, rc.right, rc.bottom };
-        DrawTextW(hdc, L"\uE70D", 1, &crc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(hdc, hOldF);
+    if (chevron) {
+        RECT crc = { (LONG)(x + Dpi(2)), rc.top, rc.right, rc.bottom };
+        D2DDrawText(rt, L"\uE70D", crc, iconFmt, txt,
+                    DWRITE_TEXT_ALIGNMENT_LEADING);
     }
-    if (hIconFont) DeleteObject(hIconFont);
+    if (iconFmt) iconFmt->Release();
+    if (labelFmt) labelFmt->Release();
+    D2DEnd();
 }
 
 static HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h) {
@@ -560,33 +680,38 @@ static POINT UIToDisplay(const EditorState& state, int ux, int uy) {
 
 // Star badge marking the primary display, drawn as a shape in the
 // box's top-left corner - not as a "(main)" text suffix.
-static void DrawPrimaryBadge(HDC hdc, const RECT& box) {
+static void DrawPrimaryBadge(ID2D1RenderTarget* rt, const RECT& box) {
     const auto& colors = ThemeGetColors();
     int d = Dpi(16);
-    int bx = box.left + Dpi(4), by = box.top + Dpi(4);
-    HBRUSH hBadge = CreateSolidBrush(colors.monitorPrimaryBorder);
-    HPEN hBadgePen = CreatePen(PS_SOLID, 1, colors.monitorPrimaryBorder);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hBadge);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hBadgePen);
-    Ellipse(hdc, bx, by, bx + d, by + d);
-    double cx = bx + d / 2.0, cy = by + d / 2.0;
-    double rO = d * 0.36, rI = d * 0.16;
-    POINT pts[10];
-    for (int k = 0; k < 10; k++) {
-        double ang = -1.5707963267948966 + k * 0.6283185307179586;
-        double r = (k % 2 == 0) ? rO : rI;
-        pts[k].x = (LONG)(cx + r * std::cos(ang));
-        pts[k].y = (LONG)(cy + r * std::sin(ang));
+    RECT badge = { box.left + Dpi(4), box.top + Dpi(4),
+                   box.left + Dpi(4) + d, box.top + Dpi(4) + d };
+    D2DFillEllipse(rt, badge, colors.monitorPrimaryBorder);
+    ID2D1PathGeometry* geo = nullptr;
+    if (!g_d2dFactory || FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo)
+        return;
+    ID2D1GeometrySink* sink = nullptr;
+    if (SUCCEEDED(geo->Open(&sink)) && sink) {
+        double cx = (badge.left + badge.right) / 2.0;
+        double cy = (badge.top + badge.bottom) / 2.0;
+        double rO = d * 0.36, rI = d * 0.16;
+        for (int k = 0; k < 10; k++) {
+            double ang = -1.5707963267948966 + k * 0.6283185307179586;
+            double r = (k % 2 == 0) ? rO : rI;
+            D2D1_POINT_2F p = D2D1::Point2F((float)(cx + r * std::cos(ang)),
+                                            (float)(cy + r * std::sin(ang)));
+            if (k == 0) sink->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+            else sink->AddLine(p);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        sink->Release();
+        ID2D1SolidColorBrush* br = D2DBrush(rt, RGB(255, 255, 255));
+        if (br) {
+            rt->FillGeometry(geo, br);
+            br->Release();
+        }
     }
-    HBRUSH hStar = CreateSolidBrush(RGB(255, 255, 255));
-    SelectObject(hdc, hStar);
-    SelectObject(hdc, GetStockObject(NULL_PEN));
-    Polygon(hdc, pts, 10);
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hStar);
-    DeleteObject(hBadgePen);
-    DeleteObject(hBadge);
+    geo->Release();
 }
 
 // Index badge: the display's number as a small filled chip in the
@@ -594,35 +719,20 @@ static void DrawPrimaryBadge(HDC hdc, const RECT& box) {
 // number is part of the tile's furniture, not of the name line, so
 // the name is typeset on its own and the number never competes with
 // it for the line's width.
-static void DrawIndexBadge(HDC hdc, const RECT& box, int index, COLORREF chipColor) {
+static void DrawIndexBadge(ID2D1RenderTarget* rt, const RECT& box, int index,
+                           COLORREF chipColor) {
     std::wstring num = std::to_wstring(index);
-    HFONT hBadgeFont = CreateFontW(-Dpi(10), 0, 0, 0, FW_BOLD, FALSE, FALSE,
-                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                   CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                   DEFAULT_PITCH, L"Segoe UI");
-    HFONT hOldF = (HFONT)SelectObject(hdc, hBadgeFont);
-    SIZE sz = {};
-    GetTextExtentPoint32W(hdc, num.c_str(), (int)num.size(), &sz);
+    IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(10),
+                                           DWRITE_FONT_WEIGHT_BOLD);
+    float tw = D2DMeasureText(fmt, num);
     int chipH = Dpi(16);
-    int chipW = sz.cx + Dpi(9);
+    int chipW = (int)(tw + 0.5f) + Dpi(9);
     if (chipW < chipH) chipW = chipH;
-    int x1 = box.right - Dpi(4), y0 = box.top + Dpi(4);
-    int x0 = x1 - chipW, y1 = y0 + chipH;
-    HBRUSH hChip = CreateSolidBrush(chipColor);
-    HPEN hChipPen = CreatePen(PS_SOLID, 1, chipColor);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hChip);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hChipPen);
-    RoundRect(hdc, x0, y0, x1, y1, Dpi(6), Dpi(6));
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hChipPen);
-    DeleteObject(hChip);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(255, 255, 255));
-    RECT txtRc = { x0, y0, x1, y1 };
-    DrawTextW(hdc, num.c_str(), -1, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, hOldF);
-    DeleteObject(hBadgeFont);
+    RECT chip = { box.right - Dpi(4) - chipW, box.top + Dpi(4),
+                  box.right - Dpi(4), box.top + Dpi(4) + chipH };
+    D2DFillRounded(rt, chip, (float)Dpi(6), chipColor);
+    D2DDrawText(rt, num, chip, fmt, RGB(255, 255, 255));
+    if (fmt) fmt->Release();
 }
 
 // One monitor tile: a bezel in the frame colour around a screen
@@ -633,63 +743,54 @@ static void DrawIndexBadge(HDC hdc, const RECT& box, int index, COLORREF chipCol
 // own line (it ellipsizes in place). The index rides in a corner
 // badge, and the primary display takes the primary palette and a
 // star badge - shapes, not text suffixes.
-static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
+static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                             const std::wstring& name, LONG width, LONG height,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
                             COLORREF textColor, COLORREF dimColor) {
-    int radius = Dpi(13);
+    float radius = (float)Dpi(13);
     RECT scr = box;
     if (frameWidth == 0) {
         // Flat: a single rounded surface in the screen colour, no
         // bezel ring. frameColor is then only the index chip's
         // colour (the badges are painted at the end).
-        HBRUSH hFace = CreateSolidBrush(screenColor);
-        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFace);
-        HPEN hOldP = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
-        SelectObject(hdc, hOldP);
-        SelectObject(hdc, hOldB);
-        DeleteObject(hFace);
+        D2DFillRounded(rt, box, radius, screenColor);
         InflateRect(&scr, -Dpi(2), -Dpi(2));
     } else {
-        HBRUSH hFrame = CreateSolidBrush(frameColor);
-        HPEN hFramePen = CreatePen(dashed ? PS_DASH : PS_SOLID, 1, frameColor);
-        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFrame);
-        HPEN hOldP = (HPEN)SelectObject(hdc, hFramePen);
-        RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
-
+        // The editor's bezel tile: frame-colour body, screen inset.
+        D2DFillRounded(rt, box, radius, frameColor);
+        if (dashed) {
+            ID2D1StrokeStyle* dash = nullptr;
+            g_d2dFactory->CreateStrokeStyle(
+                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT,
+                    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                    D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f),
+                nullptr, 0, &dash);
+            RECT ir = box;
+            InflateRect(&ir, -1, -1);
+            D2DStrokeRounded(rt, ir, radius, frameColor, 1.0f, 1.0f, dash);
+            if (dash) dash->Release();
+        }
         int bezel = frameWidth + Dpi(1);
         InflateRect(&scr, -bezel, -bezel);
-        HBRUSH hScreen = CreateSolidBrush(screenColor);
-        SelectObject(hdc, hScreen);
-        SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, scr.left, scr.top, scr.right, scr.bottom, radius, radius);
-        SelectObject(hdc, hOldP);
-        SelectObject(hdc, hOldB);
-        DeleteObject(hScreen);
-        DeleteObject(hFramePen);
-        DeleteObject(hFrame);
+        D2DFillRounded(rt, scr, radius, screenColor);
     }
 
-    SetBkMode(hdc, TRANSPARENT);
     const std::wstring& label = name;
     int innerH = scr.bottom - scr.top;
     // On a large tile the name grows with the tile, as in the
-    // sample; the standard font would look lost on it.
-    HFONT hScaledFont = nullptr;
-    HFONT hNameFont = g_hFont;
+    // sample; the standard font would look lost on it. The name
+    // face is the Display variant of the UI family.
+    float nameSize = (float)Dpi(14);
     if (innerH >= Dpi(90)) {
         int sz = innerH / 6;
         if (sz > Dpi(21)) sz = Dpi(21);
-        hScaledFont = CreateFontW(-sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                                  FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                  CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                  DEFAULT_PITCH, L"Segoe UI");
-        if (hScaledFont) hNameFont = hScaledFont;
+        nameSize = (float)sz;
     }
-    HFONT hOldF = (HFONT)SelectObject(hdc, hNameFont);
-    SetTextColor(hdc, textColor);
+    IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
+        DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI Variable Display");
+    IDWriteTextFormat* resFmt = D2DTextFormat((float)Dpi(10),
+        DWRITE_FONT_WEIGHT_NORMAL);
     if (innerH >= Dpi(40)) {
         RECT nameRc = scr;
         nameRc.left += Dpi(6);
@@ -706,23 +807,15 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
             if (nameRc.right > box.right - Dpi(26))
                 nameRc.right = box.right - Dpi(26);
         }
-        DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        D2DDrawText(rt, label, nameRc, nameFmt, textColor);
 
-        HFONT hSmall = CreateFontW(-Dpi(10), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                   CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                   DEFAULT_PITCH, L"Segoe UI");
-        SelectObject(hdc, hSmall);
-        SetTextColor(hdc, dimColor);
         std::wstring res = std::to_wstring(width) + L"x" + std::to_wstring(height);
         RECT resRc = scr;
         resRc.left += Dpi(6);
         resRc.right -= Dpi(6);
         resRc.top = nameRc.bottom;
         resRc.bottom = resRc.top + (innerH / 4 > Dpi(12) ? innerH / 4 : Dpi(12));
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(hdc, hNameFont);
-        DeleteObject(hSmall);
+        D2DDrawText(rt, res, resRc, resFmt, dimColor);
     } else {
         // Too short for two lines: the name line alone, centred.
         // The line spans the badges' vertical span, so keep its
@@ -734,13 +827,13 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
             oneRc.left = box.left + Dpi(22);
         if (oneRc.right > box.right - Dpi(26))
             oneRc.right = box.right - Dpi(26);
-        DrawTextW(hdc, label.c_str(), -1, &oneRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        D2DDrawText(rt, label, oneRc, nameFmt, textColor);
     }
-    SelectObject(hdc, hOldF);
-    if (hScaledFont) DeleteObject(hScaledFont);
+    if (nameFmt) nameFmt->Release();
+    if (resFmt) resFmt->Release();
 
-    if (isPrimary) DrawPrimaryBadge(hdc, box);
-    DrawIndexBadge(hdc, box, index, frameColor);
+    if (isPrimary) DrawPrimaryBadge(rt, box);
+    DrawIndexBadge(rt, box, index, frameColor);
 }
 
 static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
@@ -775,6 +868,10 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     state.offsetX = pad + (int)((drawW - state.totalW * state.scale) / 2);
     state.offsetY = pad + (int)((drawH - state.totalH * state.scale) / 2);
 
+    // The tiles render through Direct2D (see DrawMonitorTile);
+    // the editor's own background and hint text stay GDI.
+    ID2D1RenderTarget* rt = D2DBegin(hdc, rc);
+
     // Draw inactive monitors first (behind active)
     for (size_t i = 0; i < state.monitorRects.size(); i++) {
         auto& mr = state.monitorRects[i];
@@ -788,7 +885,7 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
         int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
                       ? state.displayIndices[i] : (int)i;
-        DrawMonitorTile(hdc, boxRc, dispIdx, tileName, mr.width, mr.height,
+        if (rt) DrawMonitorTile(rt, boxRc, dispIdx, tileName, mr.width, mr.height,
                         colors.monitorInactive, colors.monitorInactiveBorder,
                         1, true, false, colors.textDim, colors.textDim);
     }
@@ -825,10 +922,11 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
         int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
                       ? state.displayIndices[i] : (int)i;
-        DrawMonitorTile(hdc, boxRc, dispIdx, tileName, mr.width, mr.height,
+        if (rt) DrawMonitorTile(rt, boxRc, dispIdx, tileName, mr.width, mr.height,
                         bgColor, borderColor, borderWidth, false, isPrimary,
                         colors.text, colors.textDim);
     }
+    if (rt) D2DEnd();
 
     // Draw hint text
     SetBkMode(hdc, TRANSPARENT);
@@ -1297,7 +1395,7 @@ static std::vector<char> PerDisplayAvailable(const std::vector<DisplayInfo>& pro
 // filled (the primary in the primary palette); a display that is
 // not currently connected is drawn hollow, so a profile's state
 // reads from the picture instead of from a "(2 of 4 ...)" caption.
-static void DrawArrangementGlyph(HDC hdc, const RECT& area,
+static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
                                  const std::vector<DisplayInfo>& displays,
                                  const std::vector<char>& avail) {
     if (displays.empty()) return;
@@ -1334,22 +1432,13 @@ static void DrawArrangementGlyph(HDC hdc, const RECT& area,
         COLORREF border = !isAvail ? colors.monitorInactiveBorder
                         : isPrimary ? colors.monitorPrimaryBorder
                                     : colors.monitorActiveBorder;
-        HPEN hPen = CreatePen(PS_SOLID, 1, border);
-        HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-        HBRUSH hBr = nullptr;
-        HBRUSH hOldB;
         if (isAvail) {
-            hBr = CreateSolidBrush(isPrimary ? colors.monitorPrimary
-                                             : colors.monitorActive);
-            hOldB = (HBRUSH)SelectObject(hdc, hBr);
+            D2DFillRounded(rt, tr, (float)Dpi(3),
+                           isPrimary ? colors.monitorPrimary
+                                     : colors.monitorActive);
         } else {
-            hOldB = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
         }
-        RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, Dpi(3), Dpi(3));
-        SelectObject(hdc, hOldB);
-        SelectObject(hdc, hOldP);
-        if (hBr) DeleteObject(hBr);
-        DeleteObject(hPen);
     }
 }
 
@@ -1357,33 +1446,32 @@ static void DrawArrangementGlyph(HDC hdc, const RECT& area,
 // arrangement as a miniature, its name beneath, and a status dot
 // (green: everything available; amber: some displays missing).
 static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     const auto& colors = ThemeGetColors();
+    RECT listRc;
+    GetClientRect(dis->hwndItem, &listRc);
+    ID2D1RenderTarget* rt = D2DBegin(dis->hDC, listRc);
+    if (!rt) return;
     // The list's own background is the window background, so the
     // empty area and the gaps between cards blend in.
-    FillRect(hdc, &rc, ThemeGetBgBrush());
+    D2DFillRectC(rt, rc, colors.bg);
     int idx = (int)dis->itemID;
-    if (idx < 0 || idx >= (int)g_profileCards.size()) return;
+    if (idx < 0 || idx >= (int)g_profileCards.size()) {
+        D2DEnd();
+        return;
+    }
     const auto& card = g_profileCards[idx];
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
     RECT cardRc = rc;
     InflateRect(&cardRc, -Dpi(2), -Dpi(5));
-    DrawSoftShadow(hdc, cardRc, Dpi(16), colors.bg);
+    D2DShadow(rt, cardRc, (float)Dpi(16));
     COLORREF fill = selected ? BlendColor(colors.accent, colors.controlBg, 0.60)
                              : colors.controlBg;
     COLORREF edge = selected ? BlendColor(colors.accent, colors.controlBg, 0.20)
                              : BlendColor(colors.controlBorder, colors.bg, 0.45);
-    HBRUSH hFill = CreateSolidBrush(fill);
-    HPEN hPen = CreatePen(PS_SOLID, selected ? 2 : 1, edge);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-    RoundRect(hdc, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, Dpi(16), Dpi(16));
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hPen);
-    DeleteObject(hFill);
+    D2DFillRounded(rt, cardRc, (float)Dpi(16), fill);
+    D2DStrokeRounded(rt, cardRc, (float)Dpi(16), edge, selected ? 2.0f : 1.0f);
 
     // The arrangement occupies the card's upper area; the name sits
     // in a strip at the bottom. Both scale with the card height,
@@ -1392,16 +1480,14 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
                      cardRc.right - Dpi(12), cardRc.bottom - Dpi(38) };
     if (glyphRc.bottom - glyphRc.top < Dpi(14))
         glyphRc.bottom = glyphRc.top + Dpi(14);
-    DrawArrangementGlyph(hdc, glyphRc, card.displays, card.available);
+    DrawArrangementGlyph(rt, glyphRc, card.displays, card.available);
 
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, colors.text);
-    HFONT hOldF = (HFONT)SelectObject(hdc, selected ? g_hFontBold : g_hFont);
+    IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(14),
+        selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
     RECT nameRc = { cardRc.left + Dpi(8), cardRc.bottom - Dpi(32),
                     cardRc.right - Dpi(8), cardRc.bottom - Dpi(4) };
-    DrawTextW(hdc, card.name.c_str(), -1, &nameRc,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    SelectObject(hdc, hOldF);
+    D2DDrawText(rt, card.name, nameRc, nameFmt, colors.text);
+    if (nameFmt) nameFmt->Release();
 
     int availCount = 0;
     for (char a : card.available) if (a) availCount++;
@@ -1409,17 +1495,12 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
                    ? RGB(46, 160, 67) : RGB(219, 154, 26);
     int dsz = Dpi(8);
     // At the left end of the arrangement row, as in the sample.
-    int dx = cardRc.left + Dpi(11);
-    int dy = (glyphRc.top + glyphRc.bottom) / 2 - dsz / 2;
-    HBRUSH hDot = CreateSolidBrush(dot);
-    HPEN hDotPen = CreatePen(PS_SOLID, 1, dot);
-    HBRUSH hOldB2 = (HBRUSH)SelectObject(hdc, hDot);
-    HPEN hOldP2 = (HPEN)SelectObject(hdc, hDotPen);
-    Ellipse(hdc, dx, dy, dx + dsz, dy + dsz);
-    SelectObject(hdc, hOldP2);
-    SelectObject(hdc, hOldB2);
-    DeleteObject(hDotPen);
-    DeleteObject(hDot);
+    RECT dotRc = { cardRc.left + Dpi(11),
+                   (glyphRc.top + glyphRc.bottom) / 2 - dsz / 2,
+                   cardRc.left + Dpi(11) + dsz,
+                   (glyphRc.top + glyphRc.bottom) / 2 - dsz / 2 + dsz };
+    D2DFillEllipse(rt, dotRc, dot);
+    D2DEnd();
 }
 
 static void RefreshProfileList() {
@@ -1615,12 +1696,15 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         // the window ground, as in the design sample.
         FillRect(hdc, &rc, ThemeGetBgBrush());
 
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.statusText);
-        SelectObject(hdc, g_hFont);
-        rc.left += Dpi(12);
-        rc.top += Dpi(4);
-        DrawTextW(hdc, g_statusText.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (ID2D1RenderTarget* rt = D2DBegin(hdc, rc)) {
+            IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(13),
+                DWRITE_FONT_WEIGHT_NORMAL);
+            rc.left += Dpi(12);
+            D2DDrawText(rt, g_statusText, rc, fmt, colors.statusText,
+                        DWRITE_TEXT_ALIGNMENT_LEADING);
+            if (fmt) fmt->Release();
+            D2DEnd();
+        }
 
         EndPaint(hwnd, &ps);
         return 0;
@@ -1638,14 +1722,16 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     const auto& colors = ThemeGetColors();
     // The pane is the panel's surface: the arrangement sits on the
     // white panel, drawn as flat tiles with no bezel rings.
-    FillRect(hdc, &rc, ThemeGetControlBgBrush());
+    ID2D1RenderTarget* rt = D2DBegin(hdc, rc);
+    if (!rt) return;
+    D2DFillRectC(rt, rc, colors.controlBg);
 
     if (g_currentDisplays.empty()) {
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.textDim);
-        SelectObject(hdc, g_hFont);
-        RECT textRc = rc;
-        DrawTextW(hdc, L"No display information", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(14),
+            DWRITE_FONT_WEIGHT_NORMAL);
+        D2DDrawText(rt, L"No display information", rc, fmt, colors.textDim);
+        if (fmt) fmt->Release();
+        D2DEnd();
         return;
     }
 
@@ -1658,7 +1744,10 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     }
     LONG totalW = maxX - minX;
     LONG totalH = maxY - minY;
-    if (totalW == 0 || totalH == 0) return;
+    if (totalW == 0 || totalH == 0) {
+        D2DEnd();
+        return;
+    }
 
     int pad = Dpi(20);
     int drawW = rc.right - pad * 2;
@@ -1690,13 +1779,14 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
-        DrawSoftShadow(hdc, boxRc, Dpi(13), colors.controlBg);
-        DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
+        D2DShadow(rt, boxRc, (float)Dpi(13));
+        DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
                         0, false, isPrimary, colors.text, colors.textDim);
         index++;
     }
+    D2DEnd();
 }
 
 static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2104,14 +2194,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         HistoryInit();
 
-        // Header: the app title, a gear button holding the former
-        // menu bar's commands, and the window controls - the
-        // caption is gone, so they live in the header row. No menu
-        // bar, and no section captions anywhere.
-        g_hTitle = CreateWindowExW(0, L"STATIC", L"Display",
-            WS_CHILD | WS_VISIBLE, 0, 0, 200, 28, hwnd,
-            (HMENU)(intptr_t)IDC_TITLE, g_hInst, NULL);
-        SendMessageW(g_hTitle, WM_SETFONT, (WPARAM)g_hFontTitle, TRUE);
+        // Header: the app title (painted in WM_PAINT, not a
+        // control), a gear button holding the former menu bar's
+        // commands, and the window controls - the caption is gone,
+        // so they live in the header row. No menu bar, and no
+        // section captions anywhere.
         g_hBtnAdv = CreateIconBtn(hwnd, L"", IDC_BTN_ADV, 0, 0, 30, 28);
         g_hBtnMin = CreateIconBtn(hwnd, L"", IDC_BTN_MIN, 0, 0, 30, 28);
         g_hBtnMax = CreateIconBtn(hwnd, L"", IDC_BTN_MAX, 0, 0, 30, 28);
@@ -2309,7 +2396,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int contentTop = PAD + HEADER_H;
 
         // === Header: title, then gear and the window controls ===
-        MoveWindow(g_hTitle, PAD, Dpi(7), Dpi(300), Dpi(28), TRUE);
+        // (The header title is painted in WM_PAINT, not a control.)
         int capW = Dpi(38), capH = Dpi(30), capGap = Dpi(2);
         int closeX = W - PAD - capW;
         MoveWindow(g_hBtnClose, closeX, Dpi(5), capW, capH, TRUE);
@@ -2328,12 +2415,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // === Right pane, inside the white panel ===
         int layoutY = contentTop;
         int controlsH = BTN_H + GAP;
+        int detailTextH = Dpi(84);
         // Small window: the layout and the details table take turns
         // in the same area behind a tab switch, each with the full
-        // area, instead of stacking and squeezing both. In a larger
-        // window the panel holds just the layout and the controls
-        // row, as in the design sample; the details live on the
-        // small window's Details tab.
+        // area, instead of stacking and squeezing both. A larger
+        // window stacks all three inside the panel: layout, the
+        // controls row, and the compact details list under them.
         bool tabbed = H < Dpi(560);
         int areaY = layoutY;
         int stackH = contentBottom - areaY - controlsH - PAD * 2;
@@ -2361,14 +2448,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         } else {
             ShowWindow(g_hTab, SW_HIDE);
             ShowWindow(g_hLayout, SW_SHOW);
-            ShowWindow(g_hDetailsList, SW_HIDE);
-            int layoutH = stackH;
+            ShowWindow(g_hDetailsList, SW_SHOW);
+            int layoutH = stackH - detailTextH;
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
             MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
             ctrlRowY = layoutY + layoutH + PAD;
         }
 
-        // The panel wraps the tab/layout area and the controls row.
+        // The panel wraps the whole right column: the tab/layout
+        // area, the controls row, and (stacked) the details list.
         g_panelRect.left = rightX - Dpi(12);
         g_panelRect.top = areaY - Dpi(12);
         g_panelRect.right = rightX + rightW + Dpi(12);
@@ -2388,6 +2476,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnSave, buttonsX, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
+
+        // Details list, stacked mode only (in tabbed mode it lives
+        // inside the tab and was positioned above); the panel
+        // extends to wrap it.
+        if (!tabbed) {
+            int detailY = ctrlRowY + BTN_H + GAP;
+            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
+            g_panelRect.bottom = detailY + detailTextH + Dpi(12);
+        }
 
         UpdateCardHeights();
 
@@ -2431,42 +2528,41 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
     case WM_PAINT: {
-        // Default painting first, then two overlays: the white
-        // panel behind the right-hand content, and the name field's
-        // frame (the edit itself is borderless; its outline is
-        // drawn around it here, accent while it has focus). Child
-        // windows paint over both.
+        // Default painting first, then the overlays, all through
+        // Direct2D: the white panel behind the right-hand content,
+        // the header title (drawn, not a control - the borderless
+        // header has no caption for the system to typeset), and the
+        // name field's pill frame (the edit itself is borderless;
+        // its outline is drawn around it here, accent while it has
+        // focus). Child windows paint over all of it.
         LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
         HDC hdc = GetDC(hwnd);
         const auto& colors = ThemeGetColors();
-        if (g_panelRect.right > g_panelRect.left) {
-            DrawSoftShadow(hdc, g_panelRect, Dpi(18), colors.bg);
-            HBRUSH hFill = CreateSolidBrush(colors.controlBg);
-            HPEN hPen = CreatePen(PS_SOLID, 1,
-                BlendColor(colors.controlBorder, colors.bg, 0.5));
-            HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
-            HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-            RoundRect(hdc, g_panelRect.left, g_panelRect.top,
-                      g_panelRect.right, g_panelRect.bottom, Dpi(18), Dpi(18));
-            SelectObject(hdc, hOldP);
-            SelectObject(hdc, hOldB);
-            DeleteObject(hPen);
-            DeleteObject(hFill);
-        }
-        if (g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
-            RECT erc;
-            GetWindowRect(g_hEditProfileName, &erc);
-            MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
-            InflateRect(&erc, Dpi(2), Dpi(2));
-            HPEN hPen = CreatePen(PS_SOLID, 1,
-                g_nameEditFocused ? colors.accent : colors.controlBorder);
-            HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-            HBRUSH hOldB = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            int pill = erc.bottom - erc.top;
-            RoundRect(hdc, erc.left, erc.top, erc.right, erc.bottom, pill, pill);
-            SelectObject(hdc, hOldB);
-            SelectObject(hdc, hOldP);
-            DeleteObject(hPen);
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
+            if (g_panelRect.right > g_panelRect.left) {
+                D2DShadow(rt, g_panelRect, (float)Dpi(18));
+                D2DFillRounded(rt, g_panelRect, (float)Dpi(18), colors.controlBg);
+                D2DStrokeRounded(rt, g_panelRect, (float)Dpi(18),
+                    BlendColor(colors.controlBorder, colors.bg, 0.5), 1.0f);
+            }
+            IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(20),
+                DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI Variable Display");
+            RECT titleRc = { Dpi(14), Dpi(7), Dpi(320), Dpi(35) };
+            D2DDrawText(rt, L"Display", titleRc, titleFmt, colors.text,
+                        DWRITE_TEXT_ALIGNMENT_LEADING);
+            if (titleFmt) titleFmt->Release();
+            if (g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
+                RECT erc;
+                GetWindowRect(g_hEditProfileName, &erc);
+                MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
+                InflateRect(&erc, Dpi(2), Dpi(2));
+                D2DStrokeRounded(rt, erc, (float)(erc.bottom - erc.top),
+                    g_nameEditFocused ? colors.accent : colors.controlBorder,
+                    1.0f);
+            }
+            D2DEnd();
         }
         ReleaseDC(hwnd, hdc);
         return r;

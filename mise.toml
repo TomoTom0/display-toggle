@@ -4,11 +4,11 @@ run = "cmd.exe /c 'if not exist dist mkdir dist && g++ -std=c++17 -Wall -Wextra 
 
 [tasks.build-menu]
 description = "Build display_menu.exe (GUI)"
-run = "cmd.exe /c 'if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -static -mwindows'"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -ld2d1 -ldwrite -static -mwindows'"
 
 [tasks.build-all]
 description = "Build all executables"
-run = "cmd.exe /c 'if not exist dist mkdir dist && g++ -std=c++17 -Wall -Wextra -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -static -mwindows'"
+run = "cmd.exe /c 'if not exist dist mkdir dist && g++ -std=c++17 -Wall -Wextra -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -ld2d1 -ldwrite -static -mwindows'"
 
 [tasks.list]
 description = "List active displays"
