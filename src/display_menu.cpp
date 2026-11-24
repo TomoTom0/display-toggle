@@ -329,7 +329,7 @@ static void D2DFillGradientRounded(ID2D1RenderTarget* rt, const RECT& rc,
     ID2D1LinearGradientBrush* br = nullptr;
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
         D2D1::Point2F((float)rc.left, (float)rc.top),
-        D2D1::Point2F((float)rc.left, (float)rc.bottom));
+        D2D1::Point2F((float)rc.right, (float)rc.bottom));
     if (SUCCEEDED(rt->CreateLinearGradientBrush(props, stops, &br)) && br) {
         rt->FillRoundedRectangle(
             D2D1::RoundedRect(D2DRect(rc), radius, radius), br);
@@ -338,20 +338,49 @@ static void D2DFillGradientRounded(ID2D1RenderTarget* rt, const RECT& rc,
     stops->Release();
 }
 
-// The stage: the canvas design's window ground, a diagonal
-// gradient from stageTop to stageBottom. The caller passes its
-// own offset within the main window and the main window's size,
-// so the main window and the layout pane (a child) paint one
-// continuous gradient with no seam at the pane's edge.
+// A soft radial glow: a colour cloud that fades to nothing.
+// The aurora ground of the chosen design is painterly - clouds
+// of colour over a ramp - not a flat two-stop gradient.
+static void D2DGlow(ID2D1RenderTarget* rt, float cx, float cy, float r,
+                    COLORREF c, float peak) {
+    D2D1_COLOR_F c0 = D2DColor(c);
+    c0.a = peak;
+    D2D1_COLOR_F c1 = D2DColor(c);
+    c1.a = 0.0f;
+    D2D1_GRADIENT_STOP gs[2] = { { 0.0f, c0 }, { 1.0f, c1 } };
+    ID2D1GradientStopCollection* stops = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops)
+        return;
+    ID2D1RadialGradientBrush* br = nullptr;
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props =
+        D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), r, r);
+    if (SUCCEEDED(rt->CreateRadialGradientBrush(props, stops, &br)) && br) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br);
+        br->Release();
+    }
+    stops->Release();
+}
+
+// The stage: the canvas design's window ground - a diagonal
+// ramp through violet and pink with soft colour clouds over it.
+// The caller passes its own offset within the main window and
+// the main window's size, so the main window and the layout pane
+// (a child) paint one continuous ground with no seam at the
+// pane's edge.
 static void D2DFillStage(ID2D1RenderTarget* rt, const RECT& rc,
                          int originX, int originY, int fullW, int fullH) {
     const auto& colors = ThemeGetColors();
+    COLORREF mid1 = BlendColor(colors.stageTop, RGB(169, 152, 226), 0.55f);
+    COLORREF mid2 = BlendColor(RGB(241, 181, 208), colors.stageBottom, 0.45f);
     ID2D1GradientStopCollection* stops = nullptr;
-    D2D1_GRADIENT_STOP gs[2] = {
+    D2D1_GRADIENT_STOP gs[4] = {
         { 0.0f, D2DColor(colors.stageTop) },
+        { 0.38f, D2DColor(mid1) },
+        { 0.72f, D2DColor(mid2) },
         { 1.0f, D2DColor(colors.stageBottom) },
     };
-    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops)
+    if (FAILED(rt->CreateGradientStopCollection(gs, 4, &stops)) || !stops)
         return;
     ID2D1LinearGradientBrush* br = nullptr;
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
@@ -362,6 +391,15 @@ static void D2DFillStage(ID2D1RenderTarget* rt, const RECT& rc,
         br->Release();
     }
     stops->Release();
+    // Colour clouds, positioned in full-window coordinates.
+    float glowScale = (GetRValue(colors.stageTop) > 128) ? 1.0f : 0.35f;
+    float W = (float)fullW, H = (float)fullH;
+    D2DGlow(rt, W * 0.14f - originX, H * 1.04f - originY, W * 0.55f,
+            RGB(243, 164, 193), 0.50f * glowScale);
+    D2DGlow(rt, W * 0.88f - originX, H * 1.06f - originY, W * 0.50f,
+            RGB(250, 190, 140), 0.42f * glowScale);
+    D2DGlow(rt, W * 0.92f - originX, -H * 0.10f - originY, W * 0.46f,
+            RGB(158, 158, 235), 0.38f * glowScale);
 }
 
 // Clips a child window to a rounded-rectangle shape, so a floating
@@ -865,11 +903,23 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // bezel is what keeps neighbours distinct where they meet.
         const auto& tcols = ThemeGetColors();
         const TileGradient& grad = ThemeGetTileGradient(index);
-        float brad = (float)Dpi(7);
+        float brad = (float)Dpi(9);
+        // A soft shadow under the monitor, then the monitor
+        // itself: a dark bezel with a deeper chin at the bottom,
+        // like the physical screens in the chosen design. The
+        // outer box is still the exact cumulative tile, so
+        // neighbours share edges exactly; the bezel and chin are
+        // inside it.
+        RECT shadow = box;
+        OffsetRect(&shadow, 0, Dpi(5));
+        D2DFillRounded(rt, shadow, brad, RGB(30, 27, 46), 0.20f);
         D2DFillRounded(rt, box, brad, tcols.bezel);
         RECT inner = box;
-        int bez = Dpi(3);
-        InflateRect(&inner, -bez, -bez);
+        int bez = Dpi(5);
+        inner.left += bez;
+        inner.top += bez;
+        inner.right -= bez;
+        inner.bottom -= Dpi(13);
         D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
 
         int innerH = inner.bottom - inner.top;
@@ -924,8 +974,10 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         if (chipFmt) chipFmt->Release();
 
         if (isPrimary) {
-            DrawScreenStar(rt, (float)(box.right - Dpi(10)),
-                           (float)(box.top + Dpi(10)), (float)Dpi(10),
+            // The gold star straddles the monitor's top-right
+            // corner, as in the chosen design.
+            DrawScreenStar(rt, (float)(box.right - Dpi(1)),
+                           (float)(box.top + Dpi(1)), (float)Dpi(12),
                            RGB(245, 183, 49));
         }
         return;
@@ -2707,7 +2759,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             // carries the window's title at its left - the full
             // product name, the way a title bar does.
             if (g_headerRect.right > g_headerRect.left) {
-                D2DFillRectC(rt, g_headerRect, colors.glass);
+                D2DFillRectC(rt, g_headerRect, colors.glass, 0.62f);
                 RECT edge = { g_headerRect.left, g_headerRect.bottom - 1,
                               g_headerRect.right, g_headerRect.bottom };
                 D2DFillRectC(rt, edge,

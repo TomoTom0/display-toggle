@@ -34,8 +34,8 @@ static const ThemeColors LIGHT = {
     /* statusBg */            RGB(243, 243, 246),
     /* statusBorder */        RGB(210, 210, 210),
     /* statusText */          RGB(60, 60, 60),
-    /* stageTop */            RGB(216, 229, 250),
-    /* stageBottom */         RGB(250, 231, 220),
+    /* stageTop */            RGB(176, 192, 242),
+    /* stageBottom */         RGB(251, 213, 186),
     /* glass */               RGB(255, 255, 255),
     /* bezel */               RGB(24, 24, 30),
 };
