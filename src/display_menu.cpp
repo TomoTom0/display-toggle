@@ -24,7 +24,7 @@
 #define IDC_STATUS_TEXT       1002
 #define IDC_LAYOUT            1003
 #define IDC_LBL_DETAILS       1005
-#define IDC_DETAILS_TEXT      1006
+#define IDC_DETAILS_LIST      1006
 #define IDC_EDIT_PROFILE_NAME 1010
 #define IDC_BTN_SAVE          1011
 #define IDC_BTN_LOAD          1012
@@ -63,7 +63,7 @@ static HWND g_hMainWnd;
 static HWND g_hStatus;
 static HWND g_hProfileList;
 static HWND g_hLayout;
-static HWND g_hDetailsText;
+static HWND g_hDetailsList;
 static HMENU g_hMenuBar;
 static HWND g_hEditProfileName;
 static HWND g_hBtnSave;
@@ -105,7 +105,7 @@ static void SetFontBold(HWND hwnd) {
 // Re-apply font to all known child controls of main window
 static void ReapplyFonts() {
     if (g_hProfileList) SendMessageW(g_hProfileList, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hDetailsText) SendMessageW(g_hDetailsText, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hDetailsList) SendMessageW(g_hDetailsList, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hEditProfileName) SendMessageW(g_hEditProfileName, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnSave) SendMessageW(g_hBtnSave, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnLoad) SendMessageW(g_hBtnLoad, WM_SETFONT, (WPARAM)g_hFont, TRUE);
@@ -165,6 +165,33 @@ static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h)
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(edit);
     return edit;
+}
+
+// Details as a report list with real columns (# / Name / Resolution /
+// Position), replacing the multiline text box that dumped formatted
+// strings. Column widths other than Name are fixed; Name stretches
+// with the window (see the WM_SIZE handler).
+static HWND CreateDetailsList(HWND parent, int id, int x, int y, int w, int h) {
+    HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
+        LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS,
+        x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
+    SetFont(lv);
+    const auto& colors = ThemeGetColors();
+    ListView_SetBkColor(lv, colors.controlBg);
+    ListView_SetTextBkColor(lv, colors.controlBg);
+    ListView_SetTextColor(lv, colors.text);
+    struct { const wchar_t* title; int width; } cols[] = {
+        { L"#", 30 }, { L"Name", 150 }, { L"Resolution", 85 }, { L"Position", 85 },
+    };
+    for (int i = 0; i < 4; i++) {
+        LVCOLUMNW col = {};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = (LPWSTR)cols[i].title;
+        col.cx = Dpi(cols[i].width);
+        SendMessageW(lv, LVM_INSERTCOLUMNW, i, (LPARAM)&col);
+    }
+    return lv;
 }
 
 // --- Status bar ---
@@ -967,19 +994,30 @@ static void CleanupProfileListData() {
 // --- Update right pane ---
 
 static void UpdateDetails() {
-    if (g_currentDisplays.empty()) {
-        SetWindowTextW(g_hDetailsText, L"");
-        return;
-    }
-
-    std::wstring text;
+    if (!g_hDetailsList) return;
+    ListView_DeleteAllItems(g_hDetailsList);
     for (size_t i = 0; i < g_currentDisplays.size(); i++) {
         auto& d = g_currentDisplays[i];
-        text += L"#" + std::to_wstring(i) + L" " + d.friendlyName +
-            L"  " + std::to_wstring(d.width) + L"x" + std::to_wstring(d.height) +
-            L"  (" + std::to_wstring(d.x) + L"," + std::to_wstring(d.y) + L")\r\n";
+        std::wstring idx = std::to_wstring(i);
+        std::wstring res = std::to_wstring(d.width) + L"x" + std::to_wstring(d.height);
+        std::wstring pos = std::to_wstring(d.x) + L", " + std::to_wstring(d.y);
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT;
+        item.iItem = (int)i;
+        item.pszText = idx.data();
+        SendMessageW(g_hDetailsList, LVM_INSERTITEMW, 0, (LPARAM)&item);
+        auto setSub = [&](int col, LPWSTR text) {
+            LVITEMW sub = {};
+            sub.mask = LVIF_TEXT;
+            sub.iItem = (int)i;
+            sub.iSubItem = col;
+            sub.pszText = text;
+            SendMessageW(g_hDetailsList, LVM_SETITEMTEXTW, (WPARAM)i, (LPARAM)&sub);
+        };
+        setSub(1, d.friendlyName.data());
+        setSub(2, res.data());
+        setSub(3, pos.data());
     }
-    SetWindowTextW(g_hDetailsText, text.c_str());
 }
 
 static void GeneratePresentDefaultName() {
@@ -1562,7 +1600,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             0, 0, 65, 26, hwnd, (HMENU)(intptr_t)IDC_BTN_EDIT, g_hInst, NULL);
         SetFont(g_hBtnEdit);
 
-        g_hDetailsText = CreateMultiLineEdit(hwnd, IDC_DETAILS_TEXT, 0, 0, 100, 100);
+        g_hDetailsList = CreateDetailsList(hwnd, IDC_DETAILS_LIST, 0, 0, 100, 100);
 
         g_hStatus = CreateWindowExW(0, L"DisplayMenuStatus", L"Ready",
             WS_CHILD | WS_VISIBLE, 0, 0, 100, 28, hwnd, (HMENU)IDC_STATUS_TEXT, g_hInst, NULL);
@@ -1670,7 +1708,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
 
         int layoutY = PAD + LABEL_H + GAP;
-        int detailTextH = Dpi(60);
+        int detailTextH = Dpi(96);
         int controlsH = LABEL_H + GAP + BTN_H + GAP;
         int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
         if (layoutH < Dpi(80)) layoutH = Dpi(80);
@@ -1696,13 +1734,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
 
-        // Details text (fixed small height)
+        // Details list (header + up to 4 rows without scrolling)
         int detailY = ctrlRowY + BTN_H + GAP;
-        MoveWindow(g_hDetailsText, rightX, detailY, rightW, detailTextH, TRUE);
+        MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
+        if (g_hDetailsList) {
+            int nameW = rightW - Dpi(30) - Dpi(85) - Dpi(85) - Dpi(6);
+            if (nameW < Dpi(80)) nameW = Dpi(80);
+            ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
+        }
 
         // Status bar
         MoveWindow(g_hStatus, 0, H - STATUS_H, W, STATUS_H, TRUE);
         return 0;
+    }
+    case WM_NOTIFY: {
+        NMHDR* hdr = (NMHDR*)lParam;
+        if (hdr->idFrom == IDC_DETAILS_LIST && hdr->code == NM_CUSTOMDRAW) {
+            NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)lParam;
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                return CDRF_NOTIFYITEMDRAW;
+            }
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                // The primary display's row is drawn bold - the list
+                // counterpart of the badge in the layout.
+                size_t idx = (size_t)cd->nmcd.dwItemSpec;
+                if (idx < g_currentDisplays.size() &&
+                    g_currentDisplays[idx].x == 0 && g_currentDisplays[idx].y == 0) {
+                    SelectObject(cd->nmcd.hdc, g_hFontBold);
+                    return CDRF_NEWFONT;
+                }
+            }
+            return CDRF_DODEFAULT;
+        }
+        break;
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -2094,7 +2158,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
     }
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&icc);
 
     // Initialize DPI from system before any window creation
