@@ -2604,14 +2604,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetRoundedRegion(g_hBtnAdv, Dpi(32), Dpi(28), Dpi(8));
         InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === Profile column: list, then the name field and the ===
-        // buttons anchored at the column's bottom.
+        // === Profile column: the name field and the buttons at ===
+        // the top, the list below them. The actions sit where the
+        // selecting happens, not pushed down to the column's foot.
         int btnGap = Dpi(6);
-        int btnRowY = contentBottom - BTN_H;
-        int nameY = btnRowY - btnGap - BTN_H;
-        int listH = nameY - Dpi(10) - contentY;
+        int nameY = contentY;
+        int btnRowY = nameY + BTN_H + btnGap;
+        int listY = btnRowY + BTN_H + Dpi(10);
+        int listH = contentBottom - listY;
         if (listH < Dpi(60)) listH = Dpi(60);
-        MoveWindow(g_hProfileList, PAD, contentY, RAIL_W, listH, TRUE);
+        MoveWindow(g_hProfileList, PAD, listY, RAIL_W, listH, TRUE);
         SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(14));
         g_railRect = { PAD, contentY, PAD + RAIL_W, contentBottom };
         g_panelRect = {};
@@ -2702,13 +2704,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
             D2DFillStage(rt, crc, 0, 0, crc.right, crc.bottom);
             // The header bar: a defined strip across the top that
-            // the window controls sit on, not bare gradient.
+            // the window controls sit on, not bare gradient. It
+            // carries the window's title at its left - the full
+            // product name, the way a title bar does.
             if (g_headerRect.right > g_headerRect.left) {
                 D2DFillRectC(rt, g_headerRect, colors.glass);
                 RECT edge = { g_headerRect.left, g_headerRect.bottom - 1,
                               g_headerRect.right, g_headerRect.bottom };
                 D2DFillRectC(rt, edge,
                     BlendColor(colors.controlBorder, colors.glass, 0.5));
+                int textH = Dpi(24);
+                int textY = (g_headerRect.bottom - textH) / 2;
+                IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(15),
+                    DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+                RECT iconRc = { Dpi(14), textY, Dpi(14) + Dpi(24),
+                                textY + textH };
+                D2DDrawText(rt, L"\uE7F4", iconRc, iconFmt, colors.textDim,
+                            DWRITE_TEXT_ALIGNMENT_LEADING);
+                if (iconFmt) iconFmt->Release();
+                IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(14),
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    L"Segoe UI Variable Display");
+                RECT titleRc = { Dpi(14) + Dpi(28), textY,
+                                 g_headerRect.right - Dpi(200),
+                                 textY + textH };
+                D2DDrawText(rt, L"Display Toggle", titleRc, titleFmt,
+                            colors.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                if (titleFmt) titleFmt->Release();
             }
             if (g_railRect.right > g_railRect.left)
                 D2DShadow(rt, g_railRect, (float)Dpi(14));
