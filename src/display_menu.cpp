@@ -196,6 +196,30 @@ static COLORREF BlendColor(COLORREF a, COLORREF b, double t) {
                (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t));
 }
 
+// A fake soft shadow for a rounded element: three copies of its
+// silhouette in shades stepped down from the ground colour, each
+// offset one step less, so the edge falls off the way a blurred
+// shadow does instead of ending in a hard outline. GDI has no
+// blur; this is the approximation the design sample's softness
+// is matched with.
+static void DrawSoftShadow(HDC hdc, const RECT& rc, int radius, COLORREF ground) {
+    const double steps[3] = { 0.05, 0.10, 0.16 };
+    for (int i = 0; i < 3; i++) {
+        RECT sr = rc;
+        OffsetRect(&sr, 0, Dpi(3 - i));
+        COLORREF shade = BlendColor(ground, RGB(0, 0, 0), steps[i]);
+        HBRUSH hBr = CreateSolidBrush(shade);
+        HPEN hPen = CreatePen(PS_SOLID, 1, shade);
+        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hBr);
+        HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
+        RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, radius, radius);
+        SelectObject(hdc, hOldP);
+        SelectObject(hdc, hOldB);
+        DeleteObject(hPen);
+        DeleteObject(hBr);
+    }
+}
+
 // Draws one owner-drawn main-window button into the DRAWITEMSTRUCT.
 static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     const auto& colors = ThemeGetColors();
@@ -235,6 +259,7 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         edge = colors.controlBorder;
     }
     int radius = chrome ? Dpi(6) : (rc.bottom - rc.top);
+    if (!chrome) DrawSoftShadow(hdc, rc, radius, colors.controlBg);
     HBRUSH hFill = CreateSolidBrush(fill);
     HPEN hPen = CreatePen(PS_SOLID, 1, edge);
     HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
@@ -613,7 +638,7 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
                             COLORREF textColor, COLORREF dimColor) {
-    int radius = Dpi(10);
+    int radius = Dpi(13);
     RECT scr = box;
     if (frameWidth == 0) {
         // Flat: a single rounded surface in the screen colour, no
@@ -650,7 +675,20 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
     SetBkMode(hdc, TRANSPARENT);
     const std::wstring& label = name;
     int innerH = scr.bottom - scr.top;
-    HFONT hOldF = (HFONT)SelectObject(hdc, g_hFont);
+    // On a large tile the name grows with the tile, as in the
+    // sample; the standard font would look lost on it.
+    HFONT hScaledFont = nullptr;
+    HFONT hNameFont = g_hFont;
+    if (innerH >= Dpi(90)) {
+        int sz = innerH / 6;
+        if (sz > Dpi(21)) sz = Dpi(21);
+        hScaledFont = CreateFontW(-sz, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                                  FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                  CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                  DEFAULT_PITCH, L"Segoe UI");
+        if (hScaledFont) hNameFont = hScaledFont;
+    }
+    HFONT hOldF = (HFONT)SelectObject(hdc, hNameFont);
     SetTextColor(hdc, textColor);
     if (innerH >= Dpi(40)) {
         RECT nameRc = scr;
@@ -683,7 +721,7 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
         resRc.top = nameRc.bottom;
         resRc.bottom = resRc.top + (innerH / 4 > Dpi(12) ? innerH / 4 : Dpi(12));
         DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(hdc, g_hFont);
+        SelectObject(hdc, hNameFont);
         DeleteObject(hSmall);
     } else {
         // Too short for two lines: the name line alone, centred.
@@ -699,6 +737,7 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
         DrawTextW(hdc, label.c_str(), -1, &oneRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     SelectObject(hdc, hOldF);
+    if (hScaledFont) DeleteObject(hScaledFont);
 
     if (isPrimary) DrawPrimaryBadge(hdc, box);
     DrawIndexBadge(hdc, box, index, frameColor);
@@ -1330,15 +1369,17 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
     RECT cardRc = rc;
-    InflateRect(&cardRc, -Dpi(2), -Dpi(4));
-    COLORREF fill = selected ? BlendColor(colors.accent, colors.controlBg, 0.72)
+    InflateRect(&cardRc, -Dpi(2), -Dpi(5));
+    DrawSoftShadow(hdc, cardRc, Dpi(16), colors.bg);
+    COLORREF fill = selected ? BlendColor(colors.accent, colors.controlBg, 0.60)
                              : colors.controlBg;
-    COLORREF edge = selected ? colors.accent : colors.controlBorder;
+    COLORREF edge = selected ? BlendColor(colors.accent, colors.controlBg, 0.20)
+                             : BlendColor(colors.controlBorder, colors.bg, 0.45);
     HBRUSH hFill = CreateSolidBrush(fill);
     HPEN hPen = CreatePen(PS_SOLID, selected ? 2 : 1, edge);
     HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
     HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-    RoundRect(hdc, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, Dpi(14), Dpi(14));
+    RoundRect(hdc, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, Dpi(16), Dpi(16));
     SelectObject(hdc, hOldP);
     SelectObject(hdc, hOldB);
     DeleteObject(hPen);
@@ -1649,6 +1690,7 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
+        DrawSoftShadow(hdc, boxRc, Dpi(13), colors.controlBg);
         DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
@@ -2252,7 +2294,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int H = HIWORD(lParam);
         if (W <= 0 || H <= 0) return 0;
 
-        const int PAD = Dpi(12);
+        const int PAD = Dpi(14);
         const int LEFT_W = Dpi(180);
         const int GAP = Dpi(6);
         const int STATUS_H = Dpi(26);
@@ -2327,10 +2369,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         // The panel wraps the tab/layout area and the controls row.
-        g_panelRect.left = rightX - Dpi(10);
-        g_panelRect.top = areaY - Dpi(10);
-        g_panelRect.right = rightX + rightW + Dpi(10);
-        g_panelRect.bottom = ctrlRowY + BTN_H + Dpi(12);
+        g_panelRect.left = rightX - Dpi(12);
+        g_panelRect.top = areaY - Dpi(12);
+        g_panelRect.right = rightX + rightW + Dpi(12);
+        g_panelRect.bottom = ctrlRowY + BTN_H + Dpi(14);
 
         // Controls row: [name input] | [Save] [Load] [Edit]
         int btnW1 = Dpi(68);
@@ -2398,12 +2440,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         HDC hdc = GetDC(hwnd);
         const auto& colors = ThemeGetColors();
         if (g_panelRect.right > g_panelRect.left) {
+            DrawSoftShadow(hdc, g_panelRect, Dpi(18), colors.bg);
             HBRUSH hFill = CreateSolidBrush(colors.controlBg);
-            HPEN hPen = CreatePen(PS_SOLID, 1, colors.controlBorder);
+            HPEN hPen = CreatePen(PS_SOLID, 1,
+                BlendColor(colors.controlBorder, colors.bg, 0.5));
             HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
             HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
             RoundRect(hdc, g_panelRect.left, g_panelRect.top,
-                      g_panelRect.right, g_panelRect.bottom, Dpi(16), Dpi(16));
+                      g_panelRect.right, g_panelRect.bottom, Dpi(18), Dpi(18));
             SelectObject(hdc, hOldP);
             SelectObject(hdc, hOldB);
             DeleteObject(hPen);
