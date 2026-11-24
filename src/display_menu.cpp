@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
 #include <commctrl.h>
 #include <string>
 #include <vector>
@@ -33,6 +35,9 @@
 #define IDC_BTN_REFRESH       1014
 #define IDC_BTN_ADV           1015
 #define IDC_TITLE             1016
+#define IDC_BTN_MIN           1017
+#define IDC_BTN_MAX           1018
+#define IDC_BTN_CLOSE         1019
 
 // Menu IDs
 #define IDM_EDIT_OVERWRITE    2011
@@ -72,9 +77,17 @@ static HWND g_hEditProfileName;
 static HWND g_hBtnSave;
 static HWND g_hBtnLoad;
 static HWND g_hBtnEdit;
-static HWND g_hBtnRefresh;
 static HWND g_hBtnAdv;
+static HWND g_hBtnMin;
+static HWND g_hBtnMax;
+static HWND g_hBtnClose;
 static HWND g_hTitle;
+// The white rounded panel behind the right-hand content, set by
+// WM_SIZE and painted in WM_PAINT.
+static RECT g_panelRect = {};
+// Profile-card row height (already DPI-scaled), fitted by WM_SIZE
+// so the cards fill the left column like the design sample's do.
+static int g_cardItemHeight = 66;
 static HFONT g_hFont;
 static HFONT g_hFontBold;
 static HFONT g_hFontTitle;
@@ -91,6 +104,11 @@ struct ProfileCardData {
     std::vector<char> available;
 };
 static std::vector<ProfileCardData> g_profileCards;
+// The largest arrangement extent across all cards: card thumbnails
+// share one scale (set in RefreshProfileList), so a single-display
+// profile does not balloon to fill its card.
+static LONG g_cardGlyphMaxW = 0;
+static LONG g_cardGlyphMaxH = 0;
 static HICON g_hIconApp;
 static HICON g_hIconSm;
 static std::wstring g_statusText = L"Ready";
@@ -104,7 +122,7 @@ static bool g_isPresentSelected = true;
 static void CreateFonts() {
     HFONT hNew = DpiCreateFont(14, FW_NORMAL);
     HFONT hNewBold = DpiCreateFont(14, FW_BOLD);
-    HFONT hNewTitle = DpiCreateFont(17, FW_BOLD);
+    HFONT hNewTitle = DpiCreateFont(20, FW_NORMAL);
     if (g_hFont) DeleteObject(g_hFont);
     if (g_hFontBold) DeleteObject(g_hFontBold);
     if (g_hFontTitle) DeleteObject(g_hFontTitle);
@@ -129,8 +147,10 @@ static void ReapplyFonts() {
     if (g_hBtnSave) SendMessageW(g_hBtnSave, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnLoad) SendMessageW(g_hBtnLoad, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnEdit) SendMessageW(g_hBtnEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hBtnRefresh) SendMessageW(g_hBtnRefresh, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnAdv) SendMessageW(g_hBtnAdv, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnMin) SendMessageW(g_hBtnMin, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnMax) SendMessageW(g_hBtnMax, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnClose) SendMessageW(g_hBtnClose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTitle) SendMessageW(g_hTitle, WM_SETFONT, (WPARAM)g_hFontTitle, TRUE);
     if (g_hStatus) SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
@@ -162,8 +182,10 @@ static const wchar_t* ButtonGlyph(int id) {
     case IDC_BTN_SAVE:    return L"\uE74E";  // Save
     case IDC_BTN_LOAD:    return L"\uE8E5";  // Open file
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
-    case IDC_BTN_REFRESH: return L"\uE72C";  // Refresh
     case IDC_BTN_ADV:     return L"\uE713";  // Setting
+    case IDC_BTN_MIN:     return L"\uE921";  // ChromeMinimize
+    case IDC_BTN_MAX:     return L"\uE922";  // ChromeMaximize
+    case IDC_BTN_CLOSE:   return L"\uE8BB";  // ChromeClose
     default:              return nullptr;
     }
 }
@@ -184,24 +206,40 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     bool focused = (dis->itemState & ODS_FOCUS) != 0;
     bool accent = (id == IDC_BTN_SAVE);
+    // Header chrome (gear and the window controls) sits directly
+    // on the window ground: no box of its own, just the glyph.
+    bool chrome = (id == IDC_BTN_ADV || id == IDC_BTN_MIN ||
+                   id == IDC_BTN_MAX || id == IDC_BTN_CLOSE);
 
-    COLORREF fill, txt;
+    COLORREF fill, txt, edge;
     if (disabled) {
         fill = colors.controlBg;
         txt = colors.textDim;
+        edge = colors.controlBorder;
+    } else if (chrome) {
+        fill = pressed ? (id == IDC_BTN_CLOSE ? RGB(232, 17, 35)
+                                              : BlendColor(colors.bg, colors.accent, 0.25))
+                       : colors.bg;
+        txt = (pressed && id == IDC_BTN_CLOSE) ? RGB(255, 255, 255) : colors.text;
+        edge = fill;
     } else if (accent) {
-        fill = pressed ? BlendColor(colors.accent, RGB(0, 0, 0), 0.15) : colors.accent;
-        txt = RGB(255, 255, 255);
+        // A pale tint of the accent, not a solid block: the sample's
+        // Save pill is light blue with dark text.
+        fill = BlendColor(colors.accent, colors.controlBg, pressed ? 0.60 : 0.80);
+        txt = colors.text;
+        edge = BlendColor(colors.accent, colors.controlBg, 0.45);
     } else {
         fill = pressed ? BlendColor(colors.controlBg, colors.accent, 0.25)
                        : colors.controlBg;
         txt = colors.text;
+        edge = colors.controlBorder;
     }
+    int radius = chrome ? Dpi(6) : (rc.bottom - rc.top);
     HBRUSH hFill = CreateSolidBrush(fill);
-    HPEN hPen = CreatePen(PS_SOLID, 1, accent && !disabled ? fill : colors.controlBorder);
+    HPEN hPen = CreatePen(PS_SOLID, 1, edge);
     HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
     HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, Dpi(6), Dpi(6));
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
     SelectObject(hdc, hOldP);
     SelectObject(hdc, hOldB);
     DeleteObject(hPen);
@@ -212,7 +250,7 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         HPEN hFPen = CreatePen(PS_DOT, 1, txt);
         HBRUSH hOldB2 = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
         HPEN hOldP2 = (HPEN)SelectObject(hdc, hFPen);
-        RoundRect(hdc, frc.left, frc.top, frc.right, frc.bottom, Dpi(4), Dpi(4));
+        RoundRect(hdc, frc.left, frc.top, frc.right, frc.bottom, radius, radius);
         SelectObject(hdc, hOldP2);
         SelectObject(hdc, hOldB2);
         DeleteObject(hFPen);
@@ -225,6 +263,8 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     bool chevron = (id == IDC_BTN_EDIT);
 
     const wchar_t* glyph = ButtonGlyph(id);
+    if (id == IDC_BTN_MAX && g_hMainWnd && IsZoomed(g_hMainWnd))
+        glyph = L"\uE923";  // ChromeRestore
     HFONT hIconFont = nullptr;
     SIZE glyphSz = {};
     if (glyph) {
@@ -573,25 +613,39 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
                             COLORREF textColor, COLORREF dimColor) {
-    int radius = Dpi(4);
-    HBRUSH hFrame = CreateSolidBrush(frameColor);
-    HPEN hFramePen = CreatePen(dashed ? PS_DASH : PS_SOLID, 1, frameColor);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFrame);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hFramePen);
-    RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
-
+    int radius = Dpi(10);
     RECT scr = box;
-    int bezel = frameWidth + Dpi(1);
-    InflateRect(&scr, -bezel, -bezel);
-    HBRUSH hScreen = CreateSolidBrush(screenColor);
-    SelectObject(hdc, hScreen);
-    SelectObject(hdc, GetStockObject(NULL_PEN));
-    RoundRect(hdc, scr.left, scr.top, scr.right, scr.bottom, radius, radius);
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hScreen);
-    DeleteObject(hFramePen);
-    DeleteObject(hFrame);
+    if (frameWidth == 0) {
+        // Flat: a single rounded surface in the screen colour, no
+        // bezel ring. frameColor is then only the index chip's
+        // colour (the badges are painted at the end).
+        HBRUSH hFace = CreateSolidBrush(screenColor);
+        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFace);
+        HPEN hOldP = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
+        RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
+        SelectObject(hdc, hOldP);
+        SelectObject(hdc, hOldB);
+        DeleteObject(hFace);
+        InflateRect(&scr, -Dpi(2), -Dpi(2));
+    } else {
+        HBRUSH hFrame = CreateSolidBrush(frameColor);
+        HPEN hFramePen = CreatePen(dashed ? PS_DASH : PS_SOLID, 1, frameColor);
+        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFrame);
+        HPEN hOldP = (HPEN)SelectObject(hdc, hFramePen);
+        RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
+
+        int bezel = frameWidth + Dpi(1);
+        InflateRect(&scr, -bezel, -bezel);
+        HBRUSH hScreen = CreateSolidBrush(screenColor);
+        SelectObject(hdc, hScreen);
+        SelectObject(hdc, GetStockObject(NULL_PEN));
+        RoundRect(hdc, scr.left, scr.top, scr.right, scr.bottom, radius, radius);
+        SelectObject(hdc, hOldP);
+        SelectObject(hdc, hOldB);
+        DeleteObject(hScreen);
+        DeleteObject(hFramePen);
+        DeleteObject(hFrame);
+    }
 
     SetBkMode(hdc, TRANSPARENT);
     const std::wstring& label = name;
@@ -1145,6 +1199,13 @@ static void SetStatus(const std::wstring& text) {
     InvalidateRect(g_hStatus, NULL, TRUE);
 }
 
+// The idle status line, in the sample's form: state, then how many
+// displays are connected.
+static void SetIdleStatus() {
+    SetStatus(L"Ready \u2022 " + std::to_wstring(g_presentDisplays.size()) +
+              L" displays connected");
+}
+
 // --- Loadability check ---
 
 static std::vector<DisplayId> ToDisplayIds(const std::vector<DisplayInfo>& infos) {
@@ -1213,6 +1274,11 @@ static void DrawArrangementGlyph(HDC hdc, const RECT& area,
     if (totalW <= 0 || totalH <= 0) return;
     int aw = area.right - area.left, ah = area.bottom - area.top;
     double scale = (std::min)((double)aw / totalW, (double)ah / totalH);
+    if (g_cardGlyphMaxW > 0 && g_cardGlyphMaxH > 0) {
+        double cap = (std::min)((double)aw / g_cardGlyphMaxW,
+                                (double)ah / g_cardGlyphMaxH);
+        if (cap < scale) scale = cap;
+    }
     int gw = (int)std::lround(totalW * scale), gh = (int)std::lround(totalH * scale);
     int ox = area.left + (aw - gw) / 2, oy = area.top + (ah - gh) / 2;
     for (size_t i = 0; i < displays.size(); i++) {
@@ -1240,7 +1306,7 @@ static void DrawArrangementGlyph(HDC hdc, const RECT& area,
         } else {
             hOldB = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
         }
-        Rectangle(hdc, tr.left, tr.top, tr.right, tr.bottom);
+        RoundRect(hdc, tr.left, tr.top, tr.right, tr.bottom, Dpi(3), Dpi(3));
         SelectObject(hdc, hOldB);
         SelectObject(hdc, hOldP);
         if (hBr) DeleteObject(hBr);
@@ -1264,29 +1330,34 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
     RECT cardRc = rc;
-    InflateRect(&cardRc, -Dpi(2), -Dpi(3));
-    COLORREF fill = selected ? BlendColor(colors.accent, colors.bg, 0.78)
+    InflateRect(&cardRc, -Dpi(2), -Dpi(4));
+    COLORREF fill = selected ? BlendColor(colors.accent, colors.controlBg, 0.72)
                              : colors.controlBg;
     COLORREF edge = selected ? colors.accent : colors.controlBorder;
     HBRUSH hFill = CreateSolidBrush(fill);
-    HPEN hPen = CreatePen(PS_SOLID, 1, edge);
+    HPEN hPen = CreatePen(PS_SOLID, selected ? 2 : 1, edge);
     HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
     HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
-    RoundRect(hdc, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, Dpi(8), Dpi(8));
+    RoundRect(hdc, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, Dpi(14), Dpi(14));
     SelectObject(hdc, hOldP);
     SelectObject(hdc, hOldB);
     DeleteObject(hPen);
     DeleteObject(hFill);
 
-    RECT glyphRc = { cardRc.left + Dpi(12), cardRc.top + Dpi(7),
-                     cardRc.right - Dpi(12), cardRc.top + Dpi(36) };
+    // The arrangement occupies the card's upper area; the name sits
+    // in a strip at the bottom. Both scale with the card height,
+    // which WM_SIZE fits to the column.
+    RECT glyphRc = { cardRc.left + Dpi(26), cardRc.top + Dpi(10),
+                     cardRc.right - Dpi(12), cardRc.bottom - Dpi(38) };
+    if (glyphRc.bottom - glyphRc.top < Dpi(14))
+        glyphRc.bottom = glyphRc.top + Dpi(14);
     DrawArrangementGlyph(hdc, glyphRc, card.displays, card.available);
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, colors.text);
     HFONT hOldF = (HFONT)SelectObject(hdc, selected ? g_hFontBold : g_hFont);
-    RECT nameRc = { cardRc.left + Dpi(8), cardRc.top + Dpi(39),
-                    cardRc.right - Dpi(8), cardRc.bottom - Dpi(3) };
+    RECT nameRc = { cardRc.left + Dpi(8), cardRc.bottom - Dpi(32),
+                    cardRc.right - Dpi(8), cardRc.bottom - Dpi(4) };
     DrawTextW(hdc, card.name.c_str(), -1, &nameRc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(hdc, hOldF);
@@ -1296,9 +1367,9 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     COLORREF dot = (availCount == (int)card.displays.size() && !card.displays.empty())
                    ? RGB(46, 160, 67) : RGB(219, 154, 26);
     int dsz = Dpi(8);
-    // Bottom-right corner, on the name row: the top corners belong
-    // to the arrangement diagram.
-    int dx = cardRc.right - Dpi(8) - dsz, dy = cardRc.bottom - Dpi(9) - dsz;
+    // At the left end of the arrangement row, as in the sample.
+    int dx = cardRc.left + Dpi(11);
+    int dy = (glyphRc.top + glyphRc.bottom) / 2 - dsz / 2;
     HBRUSH hDot = CreateSolidBrush(dot);
     HPEN hDotPen = CreatePen(PS_SOLID, 1, dot);
     HBRUSH hOldB2 = (HBRUSH)SelectObject(hdc, hDot);
@@ -1345,6 +1416,22 @@ static void RefreshProfileList() {
         g_profileCards.push_back(std::move(card));
         int idx2 = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)p.name.c_str());
         SendMessageW(g_hProfileList, LB_SETITEMDATA, idx2, (LPARAM)new std::wstring(p.name));
+    }
+
+    // One shared thumbnail scale for all cards, from the largest
+    // arrangement extent (see DrawArrangementGlyph).
+    g_cardGlyphMaxW = 0;
+    g_cardGlyphMaxH = 0;
+    for (auto& c : g_profileCards) {
+        LONG minX = 0, minY = 0, maxX = 0, maxY = 0;
+        for (auto& d : c.displays) {
+            if (d.x < minX) minX = d.x;
+            if (d.y < minY) minY = d.y;
+            if (d.x + d.width > maxX) maxX = d.x + d.width;
+            if (d.y + d.height > maxY) maxY = d.y + d.height;
+        }
+        if (maxX - minX > g_cardGlyphMaxW) g_cardGlyphMaxW = maxX - minX;
+        if (maxY - minY > g_cardGlyphMaxH) g_cardGlyphMaxH = maxY - minY;
     }
 
     // Re-select current item
@@ -1398,6 +1485,24 @@ static void UpdateDetails() {
     }
 }
 
+// Fits the profile cards to the list's height: the cards share
+// the column evenly (never below the compact minimum), so the
+// left column is filled the way the design sample fills it
+// instead of stacking short rows at the top.
+static void UpdateCardHeights() {
+    if (!g_hProfileList) return;
+    int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
+    if (count <= 0) return;
+    RECT lrc;
+    GetClientRect(g_hProfileList, &lrc);
+    int h = (lrc.bottom - lrc.top) / count;
+    if (h < Dpi(66)) h = Dpi(66);
+    g_cardItemHeight = h;
+    for (int i = 0; i < count; i++)
+        SendMessageW(g_hProfileList, LB_SETITEMHEIGHT, i, h);
+    InvalidateRect(g_hProfileList, NULL, TRUE);
+}
+
 static void GeneratePresentDefaultName() {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -1442,6 +1547,8 @@ static void ShowHeaderPopup(HWND hwnd) {
     RECT rc;
     GetWindowRect(g_hBtnAdv, &rc);
     HMENU hPopup = CreatePopupMenu();
+    AppendMenuW(hPopup, MF_STRING, IDC_BTN_REFRESH, L"Refresh");
+    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hPopup, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save New");
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hPopup, MF_STRING, IDM_ADV_GENERATE, L"Generate individual exe");
@@ -1463,14 +1570,9 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         GetClientRect(hwnd, &rc);
 
         const auto& colors = ThemeGetColors();
-        FillRect(hdc, &rc, ThemeGetStatusBgBrush());
-
-        HPEN hPen = CreatePen(PS_SOLID, 1, colors.statusBorder);
-        HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
-        MoveToEx(hdc, 0, 0, NULL);
-        LineTo(hdc, rc.right, 0);
-        SelectObject(hdc, hOldPen);
-        DeleteObject(hPen);
+        // No strip of its own: the status line sits directly on
+        // the window ground, as in the design sample.
+        FillRect(hdc, &rc, ThemeGetBgBrush());
 
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, colors.statusText);
@@ -1493,8 +1595,9 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     GetClientRect(hwnd, &rc);
 
     const auto& colors = ThemeGetColors();
-    // No frame: the arrangement sits on the window's open surface.
-    FillRect(hdc, &rc, ThemeGetBgBrush());
+    // The pane is the panel's surface: the arrangement sits on the
+    // white panel, drawn as flat tiles with no bezel rings.
+    FillRect(hdc, &rc, ThemeGetControlBgBrush());
 
     if (g_currentDisplays.empty()) {
         SetBkMode(hdc, TRANSPARENT);
@@ -1549,7 +1652,7 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
-                        Dpi(2), false, isPrimary, colors.text, colors.textDim);
+                        0, false, isPrimary, colors.text, colors.textDim);
         index++;
     }
 }
@@ -1952,16 +2055,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // class registration.
         CreateFonts();
         ThemeApplyDarkTitleBar(hwnd);
+        {   // The window has no caption (see WM_NCCALCSIZE); keep
+            // the drop shadow a framed window would have.
+            MARGINS m = { 1, 1, 1, 1 };
+            DwmExtendFrameIntoClientArea(hwnd, &m);
+        }
         HistoryInit();
 
-        // Header: the app title and a gear button holding the
-        // former menu bar's commands. No menu bar, and no section
-        // captions anywhere - the panes explain themselves.
-        g_hTitle = CreateWindowExW(0, L"STATIC", L"Display Toggle",
+        // Header: the app title, a gear button holding the former
+        // menu bar's commands, and the window controls - the
+        // caption is gone, so they live in the header row. No menu
+        // bar, and no section captions anywhere.
+        g_hTitle = CreateWindowExW(0, L"STATIC", L"Display",
             WS_CHILD | WS_VISIBLE, 0, 0, 200, 28, hwnd,
             (HMENU)(intptr_t)IDC_TITLE, g_hInst, NULL);
         SendMessageW(g_hTitle, WM_SETFONT, (WPARAM)g_hFontTitle, TRUE);
         g_hBtnAdv = CreateIconBtn(hwnd, L"", IDC_BTN_ADV, 0, 0, 30, 28);
+        g_hBtnMin = CreateIconBtn(hwnd, L"", IDC_BTN_MIN, 0, 0, 30, 28);
+        g_hBtnMax = CreateIconBtn(hwnd, L"", IDC_BTN_MAX, 0, 0, 30, 28);
+        g_hBtnClose = CreateIconBtn(hwnd, L"", IDC_BTN_CLOSE, 0, 0, 30, 28);
 
         // Create all controls at dummy position; WM_SIZE will layout them
         g_hProfileList = CreateWindowExW(0, L"LISTBOX", L"",
@@ -1969,7 +2081,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
             0, 0, 100, 100, hwnd, (HMENU)(intptr_t)IDC_LIST_PROFILES, g_hInst, NULL);
         SetFont(g_hProfileList);
-        g_hBtnRefresh = CreateIconBtn(hwnd, L"Refresh", IDC_BTN_REFRESH, 0, 0, 80, 26);
 
         // Tab switch for small windows (layout / details take turns
         // in the same area); created before the two panes so they
@@ -1996,6 +2107,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
             0, 0, 100, 26, hwnd, (HMENU)(intptr_t)IDC_EDIT_PROFILE_NAME, g_hInst, NULL);
         SetFont(g_hEditProfileName);
+        // Text padding inside the pill frame.
+        SendMessageW(g_hEditProfileName, EM_SETMARGINS,
+                     EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(Dpi(10), Dpi(6)));
         g_hBtnSave = CreateIconBtn(hwnd, L"Save", IDC_BTN_SAVE, 0, 0, 60, 26);
         g_hBtnLoad = CreateIconBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
         g_hBtnEdit = CreateIconBtn(hwnd, L"Edit", IDC_BTN_EDIT, 0, 0, 65, 26);
@@ -2010,6 +2125,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         RefreshPresent();
         RefreshProfileList();
         SelectPresent();
+        SetIdleStatus();
 
         // Trigger initial layout
         RECT rc;
@@ -2021,6 +2137,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DpiUpdate(wParam);
         CreateFonts();
         ReapplyFonts();
+        if (g_hEditProfileName)
+            SendMessageW(g_hEditProfileName, EM_SETMARGINS,
+                         EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                         MAKELPARAM(Dpi(10), Dpi(6)));
         // Resize window using suggested rect
         RECT* rc = (RECT*)lParam;
         SetWindowPos(hwnd, NULL, rc->left, rc->top,
@@ -2031,6 +2151,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE: {
         RefreshPresent();
         RefreshProfileList();
+        SetIdleStatus();
         break;
     }
     case WM_SETTINGCHANGE: {
@@ -2080,6 +2201,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         FillRect(hdc, &rc, ThemeGetBgBrush());
         return 1;
     }
+    case WM_NCCALCSIZE: {
+        // Borderless: the client area takes the caption's place.
+        // The client rect is computed from the proposed window
+        // rect directly: inset by the sizing frame on the sides
+        // and bottom (and on top only when maximized, where the
+        // window overhangs the screen by the frame); the top of
+        // the client is the window's top edge, and the header row
+        // inside it carries the title and window controls.
+        int fx = GetSystemMetrics(SM_CXSIZEFRAME) +
+                 GetSystemMetrics(SM_CXPADDEDBORDER);
+        int fy = GetSystemMetrics(SM_CYSIZEFRAME) +
+                 GetSystemMetrics(SM_CXPADDEDBORDER);
+        // At creation the message arrives with wParam FALSE and a
+        // plain RECT; on later resizes it carries NCCALCSIZE_PARAMS.
+        // Both get the same insets.
+        RECT* rc = wParam ? &((NCCALCSIZE_PARAMS*)lParam)->rgrc[0]
+                          : (RECT*)lParam;
+        rc->left += fx;
+        rc->right -= fx;
+        rc->bottom -= fy;
+        if (IsZoomed(hwnd)) rc->top += fy;
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        // The top frame strip resizes, the rest of the header row
+        // drags the window - together they replace the caption.
+        LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (r == HTCLIENT && !IsZoomed(hwnd)) {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            int fy = GetSystemMetrics(SM_CYSIZEFRAME) +
+                     GetSystemMetrics(SM_CXPADDEDBORDER);
+            if (pt.y >= 0 && pt.y < fy) return HTTOP;
+            if (pt.y >= 0 && pt.y < Dpi(40)) return HTCAPTION;
+        }
+        return r;
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
         mmi->ptMinTrackSize.x = Dpi(700);
@@ -2098,8 +2256,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const int LEFT_W = Dpi(180);
         const int GAP = Dpi(6);
         const int STATUS_H = Dpi(26);
-        const int BTN_H = Dpi(28);
-        const int REFRESH_H = Dpi(28);
+        const int BTN_H = Dpi(32);
         const int HEADER_H = Dpi(40);
 
         int rightX = LEFT_W + PAD * 2;
@@ -2109,30 +2266,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int contentBottom = H - STATUS_H;
         int contentTop = PAD + HEADER_H;
 
-        // === Header ===
-        MoveWindow(g_hTitle, PAD, Dpi(8), Dpi(300), Dpi(26), TRUE);
-        MoveWindow(g_hBtnAdv, W - PAD - Dpi(32), Dpi(7), Dpi(32), Dpi(28), TRUE);
+        // === Header: title, then gear and the window controls ===
+        MoveWindow(g_hTitle, PAD, Dpi(7), Dpi(300), Dpi(28), TRUE);
+        int capW = Dpi(38), capH = Dpi(30), capGap = Dpi(2);
+        int closeX = W - PAD - capW;
+        MoveWindow(g_hBtnClose, closeX, Dpi(5), capW, capH, TRUE);
+        MoveWindow(g_hBtnMax, closeX - capGap - capW, Dpi(5), capW, capH, TRUE);
+        MoveWindow(g_hBtnMin, closeX - 2 * (capGap + capW), Dpi(5), capW, capH, TRUE);
+        MoveWindow(g_hBtnAdv, closeX - 2 * (capGap + capW) - Dpi(8) - Dpi(32),
+                   Dpi(6), Dpi(32), Dpi(28), TRUE);
+        InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === Left pane ===
-        int refreshY = contentBottom - PAD - REFRESH_H;
+        // === Left pane: the cards fill the whole column ===
         int listY = contentTop;
-        int listH = refreshY - listY - GAP;
+        int listH = contentBottom - PAD - listY;
         if (listH < Dpi(50)) listH = Dpi(50);
         MoveWindow(g_hProfileList, PAD, listY, LEFT_W, listH, TRUE);
-        MoveWindow(g_hBtnRefresh, PAD, refreshY, LEFT_W, REFRESH_H, TRUE);
 
-        // === Right pane ===
+        // === Right pane, inside the white panel ===
         int layoutY = contentTop;
-        int detailTextH = Dpi(84);
         int controlsH = BTN_H + GAP;
         // Small window: the layout and the details table take turns
         // in the same area behind a tab switch, each with the full
-        // area, instead of stacking and squeezing both. Larger
-        // windows stack them (layout takes the height, the table
-        // stays compact at the bottom).
+        // area, instead of stacking and squeezing both. In a larger
+        // window the panel holds just the layout and the controls
+        // row, as in the design sample; the details live on the
+        // small window's Details tab.
         bool tabbed = H < Dpi(560);
-        // Both modes start at the content top: there are no section
-        // labels, and in tabbed mode the tab header heads the area.
         int areaY = layoutY;
         int stackH = contentBottom - areaY - controlsH - PAD * 2;
         int ctrlRowY;
@@ -2159,17 +2319,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         } else {
             ShowWindow(g_hTab, SW_HIDE);
             ShowWindow(g_hLayout, SW_SHOW);
-            ShowWindow(g_hDetailsList, SW_SHOW);
-            int layoutH = stackH - detailTextH;
+            ShowWindow(g_hDetailsList, SW_HIDE);
+            int layoutH = stackH;
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
             MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
             ctrlRowY = layoutY + layoutH + PAD;
         }
 
+        // The panel wraps the tab/layout area and the controls row.
+        g_panelRect.left = rightX - Dpi(10);
+        g_panelRect.top = areaY - Dpi(10);
+        g_panelRect.right = rightX + rightW + Dpi(10);
+        g_panelRect.bottom = ctrlRowY + BTN_H + Dpi(12);
+
         // Controls row: [name input] | [Save] [Load] [Edit]
-        int btnW1 = Dpi(64);
-        int btnW2 = Dpi(72);
-        int btnGap = Dpi(4);
+        int btnW1 = Dpi(68);
+        int btnW2 = Dpi(76);
+        int btnGap = Dpi(6);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
         int inputX = rightX;
         int buttonsX = rightX + rightW - buttonsW;
@@ -2181,12 +2347,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
 
-        // Details list, stacked mode only (in tabbed mode it lives
-        // inside the tab and was positioned above)
-        if (!tabbed) {
-            int detailY = ctrlRowY + BTN_H + GAP;
-            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
-        }
+        UpdateCardHeights();
+
         if (g_hDetailsList) {
             // Reapply every column width at the current DPI (this
             // runs on WM_DPICHANGED too, via the re-layout): the
@@ -2209,7 +2371,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_MEASUREITEM: {
         MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
         if (mis->CtlID == IDC_LIST_PROFILES) {
-            mis->itemHeight = Dpi(66);
+            mis->itemHeight = g_cardItemHeight;
             return TRUE;
         }
         break;
@@ -2227,27 +2389,42 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
     case WM_PAINT: {
-        // Default painting first, then the name field's frame: the
-        // edit itself is borderless, so the rounded outline is
-        // drawn around it here (accent while it has focus).
+        // Default painting first, then two overlays: the white
+        // panel behind the right-hand content, and the name field's
+        // frame (the edit itself is borderless; its outline is
+        // drawn around it here, accent while it has focus). Child
+        // windows paint over both.
         LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
+        HDC hdc = GetDC(hwnd);
+        const auto& colors = ThemeGetColors();
+        if (g_panelRect.right > g_panelRect.left) {
+            HBRUSH hFill = CreateSolidBrush(colors.controlBg);
+            HPEN hPen = CreatePen(PS_SOLID, 1, colors.controlBorder);
+            HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFill);
+            HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
+            RoundRect(hdc, g_panelRect.left, g_panelRect.top,
+                      g_panelRect.right, g_panelRect.bottom, Dpi(16), Dpi(16));
+            SelectObject(hdc, hOldP);
+            SelectObject(hdc, hOldB);
+            DeleteObject(hPen);
+            DeleteObject(hFill);
+        }
         if (g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
-            HDC hdc = GetDC(hwnd);
             RECT erc;
             GetWindowRect(g_hEditProfileName, &erc);
             MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
             InflateRect(&erc, Dpi(2), Dpi(2));
-            const auto& colors = ThemeGetColors();
             HPEN hPen = CreatePen(PS_SOLID, 1,
                 g_nameEditFocused ? colors.accent : colors.controlBorder);
             HPEN hOldP = (HPEN)SelectObject(hdc, hPen);
             HBRUSH hOldB = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            RoundRect(hdc, erc.left, erc.top, erc.right, erc.bottom, Dpi(6), Dpi(6));
+            int pill = erc.bottom - erc.top;
+            RoundRect(hdc, erc.left, erc.top, erc.right, erc.bottom, pill, pill);
             SelectObject(hdc, hOldB);
             SelectObject(hdc, hOldP);
             DeleteObject(hPen);
-            ReleaseDC(hwnd, hdc);
         }
+        ReleaseDC(hwnd, hdc);
         return r;
     }
     case WM_NOTIFY: {
@@ -2371,6 +2548,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ShowHeaderPopup(hwnd);
             return 0;
         }
+        // --- Header window controls (the caption is gone) ---
+        case IDC_BTN_MIN: {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return 0;
+        }
+        case IDC_BTN_MAX: {
+            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        }
+        case IDC_BTN_CLOSE: {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
         // --- Name field focus (for its painted frame) ---
         case IDC_EDIT_PROFILE_NAME: {
             if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS) {
@@ -2390,7 +2580,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_isPresentSelected) {
                 SelectPresent();
             }
-            SetStatus(L"Refreshed current display info");
+            SetIdleStatus();
             return 0;
         }
         // --- Edit: Edit Layout ---
@@ -2816,6 +3006,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // Set icon for taskbar / Alt-Tab
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_hIconApp);
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hIconSm);
+
+    // Apply the borderless frame (WM_NCCALCSIZE) from the start.
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);

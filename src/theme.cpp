@@ -16,7 +16,7 @@ static HBRUSH s_statusBgBrush = NULL;
 
 // Light theme colors
 static const ThemeColors LIGHT = {
-    /* bg */                  RGB(255, 255, 255),
+    /* bg */                  RGB(243, 243, 246),
     /* text */                RGB(30, 30, 30),
     /* textDim */             RGB(120, 120, 120),
     /* border */              RGB(200, 200, 200),
@@ -31,7 +31,7 @@ static const ThemeColors LIGHT = {
     /* monitorDraggedBorder */RGB(220, 150, 50),
     /* monitorInactive */     RGB(220, 220, 220),
     /* monitorInactiveBorder*/RGB(150, 150, 150),
-    /* statusBg */            RGB(240, 240, 240),
+    /* statusBg */            RGB(243, 243, 246),
     /* statusBorder */        RGB(210, 210, 210),
     /* statusText */          RGB(60, 60, 60),
 };
@@ -42,7 +42,7 @@ static const ThemeColors DARK = {
     /* text */                RGB(220, 220, 220),
     /* textDim */             RGB(140, 140, 140),
     /* border */              RGB(60, 60, 60),
-    /* controlBg */           RGB(32, 32, 32),
+    /* controlBg */           RGB(47, 47, 51),
     /* controlBorder */       RGB(70, 70, 70),
     /* accent */              RGB(100, 160, 255),
     /* monitorActive */       RGB(40, 60, 90),
