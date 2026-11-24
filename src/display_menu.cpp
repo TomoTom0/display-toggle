@@ -83,9 +83,12 @@ static HWND g_hBtnAdv;
 static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
-// The white rounded panel behind the right-hand content, set by
-// WM_SIZE and painted in WM_PAINT.
+// The floating glass surfaces of the canvas design, set by
+// WM_SIZE and painted (or shadowed) in WM_PAINT: the toolbar bar
+// behind the controls row, the profile rail, and the details bar.
 static RECT g_panelRect = {};
+static RECT g_railRect = {};
+static RECT g_detailRect = {};
 // Profile-card row height (already DPI-scaled), fitted by WM_SIZE
 // so the cards fill the left column like the design sample's do.
 static int g_cardItemHeight = 66;
@@ -311,6 +314,64 @@ static void D2DShadow(ID2D1RenderTarget* rt, const RECT& rc, float radius) {
     }
 }
 
+// A vertical two-stop gradient inside a rounded rectangle - the
+// screen surface of a tile in the canvas design.
+static void D2DFillGradientRounded(ID2D1RenderTarget* rt, const RECT& rc,
+                                   float radius, COLORREF top, COLORREF bottom) {
+    ID2D1GradientStopCollection* stops = nullptr;
+    D2D1_GRADIENT_STOP gs[2] = {
+        { 0.0f, D2DColor(top) },
+        { 1.0f, D2DColor(bottom) },
+    };
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops)
+        return;
+    ID2D1LinearGradientBrush* br = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F((float)rc.left, (float)rc.top),
+        D2D1::Point2F((float)rc.left, (float)rc.bottom));
+    if (SUCCEEDED(rt->CreateLinearGradientBrush(props, stops, &br)) && br) {
+        rt->FillRoundedRectangle(
+            D2D1::RoundedRect(D2DRect(rc), radius, radius), br);
+        br->Release();
+    }
+    stops->Release();
+}
+
+// The stage: the canvas design's window ground, a diagonal
+// gradient from stageTop to stageBottom. The caller passes its
+// own offset within the main window and the main window's size,
+// so the main window and the layout pane (a child) paint one
+// continuous gradient with no seam at the pane's edge.
+static void D2DFillStage(ID2D1RenderTarget* rt, const RECT& rc,
+                         int originX, int originY, int fullW, int fullH) {
+    const auto& colors = ThemeGetColors();
+    ID2D1GradientStopCollection* stops = nullptr;
+    D2D1_GRADIENT_STOP gs[2] = {
+        { 0.0f, D2DColor(colors.stageTop) },
+        { 1.0f, D2DColor(colors.stageBottom) },
+    };
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops)
+        return;
+    ID2D1LinearGradientBrush* br = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F((float)-originX, (float)-originY),
+        D2D1::Point2F((float)(fullW - originX), (float)(fullH - originY)));
+    if (SUCCEEDED(rt->CreateLinearGradientBrush(props, stops, &br)) && br) {
+        rt->FillRectangle(D2DRect(rc), br);
+        br->Release();
+    }
+    stops->Release();
+}
+
+// Clips a child window to a rounded-rectangle shape, so a floating
+// surface has no square corners for the stage to show through.
+static void SetRoundedRegion(HWND hwnd, int w, int h, int radiusPx) {
+    if (!hwnd || w <= 0 || h <= 0) return;
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1,
+                                  radiusPx * 2, radiusPx * 2);
+    if (rgn) SetWindowRgn(hwnd, rgn, TRUE);
+}
+
 // A DirectWrite text format. Sizes are pixels (the render target
 // runs at 96 DPI). Names get character ellipsis trimming, the
 // DirectWrite counterpart of the GDI DT_END_ELLIPSIS the layout
@@ -383,30 +444,33 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         txt = colors.textDim;
         edge = colors.controlBorder;
     } else if (chrome) {
+        // Floating glass chips on the stage.
         fill = pressed ? (id == IDC_BTN_CLOSE ? RGB(232, 17, 35)
-                                              : BlendColor(colors.bg, colors.accent, 0.25))
-                       : colors.bg;
+                                              : BlendColor(colors.glass, colors.accent, 0.25))
+                       : colors.glass;
         txt = (pressed && id == IDC_BTN_CLOSE) ? RGB(255, 255, 255) : colors.text;
-        edge = fill;
+        edge = BlendColor(colors.controlBorder, colors.glass, 0.4);
     } else if (accent) {
-        // A pale tint of the accent, not a solid block: the sample's
-        // Save pill is light blue with dark text.
-        fill = BlendColor(colors.accent, colors.controlBg, pressed ? 0.60 : 0.80);
-        txt = colors.text;
-        edge = BlendColor(colors.accent, colors.controlBg, 0.45);
+        // The canvas design's Save is a solid accent block with
+        // white text.
+        fill = pressed ? BlendColor(colors.accent, RGB(0, 0, 0), 0.18)
+                       : colors.accent;
+        txt = RGB(255, 255, 255);
+        edge = fill;
     } else {
         fill = pressed ? BlendColor(colors.controlBg, colors.accent, 0.25)
                        : colors.controlBg;
         txt = colors.text;
         edge = colors.controlBorder;
     }
-    float radius = chrome ? (float)Dpi(6) : (float)(rc.bottom - rc.top);
+    float radius = chrome ? (float)Dpi(8) : (float)Dpi(10);
     // Paint the whole button rectangle with the surface it sits
     // on first. Only the rounded shape was painted before, so the
-    // rectangle's corners kept whatever was underneath - the grey
-    // window ground on the white panel - and every button showed
-    // a rectangular ghost around its rounded shape.
-    D2DFillRectC(rt, rc, chrome ? colors.bg : colors.controlBg);
+    // rectangle's corners kept whatever was underneath showing
+    // through - a rectangular ghost around every button. (The
+    // buttons also carry rounded window regions now, so the
+    // corners outside the shape are not part of the window.)
+    D2DFillRectC(rt, rc, colors.glass);
     if (!chrome) D2DShadow(rt, rc, radius);
     D2DFillRounded(rt, rc, radius, fill);
     if (!chrome) D2DStrokeRounded(rt, rc, radius, edge, 1.0f);
@@ -509,8 +573,8 @@ static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h)
 // whenever the theme changes, not only at creation.
 static void ApplyDetailsListColors(HWND lv) {
     const auto& colors = ThemeGetColors();
-    ListView_SetBkColor(lv, colors.controlBg);
-    ListView_SetTextBkColor(lv, colors.controlBg);
+    ListView_SetBkColor(lv, colors.glass);
+    ListView_SetTextBkColor(lv, colors.glass);
     ListView_SetTextColor(lv, colors.text);
 }
 
@@ -520,7 +584,7 @@ static void ApplyDetailsListColors(HWND lv) {
 // with the window (see the WM_SIZE handler).
 static HWND CreateDetailsList(HWND parent, int id, int x, int y, int w, int h) {
     HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP |
         LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(lv);
@@ -741,6 +805,39 @@ static void DrawIndexBadge(ID2D1RenderTarget* rt, const RECT& box, int index,
     if (fmt) fmt->Release();
 }
 
+// A star centred at (cx, cy) with outer radius r, filled in c on
+// a disc of discColor - the primary marker of the canvas design,
+// a gold rosette sitting on the tile's top-right corner.
+static void DrawScreenStar(ID2D1RenderTarget* rt, float cx, float cy,
+                           float r, COLORREF discColor) {
+    RECT disc = { (LONG)(cx - r), (LONG)(cy - r), (LONG)(cx + r), (LONG)(cy + r) };
+    D2DFillEllipse(rt, disc, discColor);
+    ID2D1PathGeometry* geo = nullptr;
+    if (!g_d2dFactory || FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo)
+        return;
+    ID2D1GeometrySink* sink = nullptr;
+    if (SUCCEEDED(geo->Open(&sink)) && sink) {
+        double rO = r * 0.62, rI = r * 0.28;
+        for (int k = 0; k < 10; k++) {
+            double ang = -1.5707963267948966 + k * 0.6283185307179586;
+            double rr = (k % 2 == 0) ? rO : rI;
+            D2D1_POINT_2F p = D2D1::Point2F((float)(cx + rr * std::cos(ang)),
+                                            (float)(cy + rr * std::sin(ang)));
+            if (k == 0) sink->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+            else sink->AddLine(p);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        sink->Release();
+        ID2D1SolidColorBrush* br = D2DBrush(rt, RGB(255, 255, 255));
+        if (br) {
+            rt->FillGeometry(geo, br);
+            br->Release();
+        }
+    }
+    geo->Release();
+}
+
 // One monitor tile: a bezel in the frame colour around a screen
 // area, with the name and resolution typeset inside the screen -
 // the name on the main line, the resolution beneath it in a
@@ -757,14 +854,80 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
     float radius = (float)Dpi(13);
     RECT scr = box;
     if (frameWidth == 0) {
-        // Flat: a single rounded surface in the screen colour, no
-        // bezel ring - but outlined in the frame colour. Two
-        // same-colour tiles share an edge exactly (the layout draws
-        // shared edges at the same pixel), so without the outline
-        // the boundary between them vanishes into one surface.
-        D2DFillRounded(rt, box, radius, screenColor);
-        D2DStrokeRounded(rt, box, radius, frameColor, 1.0f);
-        InflateRect(&scr, -Dpi(2), -Dpi(2));
+        // Canvas design: the tile is a physical screen - a thin
+        // dark bezel around a gradient display surface in this
+        // display's own colour pair. The name and resolution sit
+        // at the screen's top-left in white, the number chip at
+        // its bottom-left, and the primary's gold star rides the
+        // top-right corner. Tiles still share edges exactly (the
+        // layout computes them from cumulative coordinates); the
+        // bezel is what keeps neighbours distinct where they meet.
+        const auto& tcols = ThemeGetColors();
+        const TileGradient& grad = ThemeGetTileGradient(index);
+        float brad = (float)Dpi(7);
+        D2DFillRounded(rt, box, brad, tcols.bezel);
+        RECT inner = box;
+        int bez = Dpi(3);
+        InflateRect(&inner, -bez, -bez);
+        D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
+
+        int innerH = inner.bottom - inner.top;
+        float nameSize = (float)Dpi(13);
+        if (innerH >= Dpi(80)) {
+            int sz = innerH / 6;
+            if (sz > Dpi(20)) sz = Dpi(20);
+            nameSize = (float)sz;
+        }
+        IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
+        IDWriteTextFormat* resFmt = D2DTextFormat((float)Dpi(11),
+            DWRITE_FONT_WEIGHT_NORMAL);
+        RECT nameRc = inner;
+        nameRc.left += Dpi(9);
+        nameRc.right -= isPrimary ? Dpi(30) : Dpi(9);
+        nameRc.top += Dpi(7);
+        nameRc.bottom = nameRc.top + (int)nameSize + Dpi(6);
+        D2DDrawText(rt, name, nameRc, nameFmt, RGB(255, 255, 255),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        if (innerH >= Dpi(52)) {
+            std::wstring res = std::to_wstring(width) + L"x" +
+                               std::to_wstring(height);
+            RECT resRc = inner;
+            resRc.left += Dpi(9);
+            resRc.right -= Dpi(9);
+            resRc.top = nameRc.bottom;
+            resRc.bottom = resRc.top + Dpi(15);
+            D2DDrawText(rt, res, resRc, resFmt, RGB(255, 255, 255),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 0.85f);
+        }
+        if (nameFmt) nameFmt->Release();
+        if (resFmt) resFmt->Release();
+
+        // Number chip, bottom-left of the screen. The number is
+        // the display's index, matching the details list's #.
+        std::wstring num = std::to_wstring(index);
+        IDWriteTextFormat* chipFmt = D2DTextFormat((float)Dpi(11),
+            DWRITE_FONT_WEIGHT_BOLD);
+        float tw = D2DMeasureText(chipFmt, num);
+        int chipH = Dpi(17);
+        int chipW = (int)(tw + 0.5f) + Dpi(10);
+        if (chipW < chipH) chipW = chipH;
+        RECT chip = { inner.left + Dpi(7),
+                      inner.bottom - Dpi(7) - chipH,
+                      inner.left + Dpi(7) + chipW,
+                      inner.bottom - Dpi(7) };
+        D2DFillRounded(rt, chip, (float)Dpi(6), RGB(255, 255, 255), 0.30f);
+        D2DDrawText(rt, num, chip, chipFmt, RGB(255, 255, 255));
+        if (chipFmt) chipFmt->Release();
+
+        if (isPrimary) {
+            DrawScreenStar(rt, (float)(box.right - Dpi(10)),
+                           (float)(box.top + Dpi(10)), (float)Dpi(10),
+                           RGB(245, 183, 49));
+        }
+        return;
     } else {
         // The editor's bezel tile: frame-colour body, screen inset.
         D2DFillRounded(rt, box, radius, frameColor);
@@ -1437,20 +1600,17 @@ static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
         if (tr.right - tr.left < 2) tr.right = tr.left + 2;
         if (tr.bottom - tr.top < 2) tr.bottom = tr.top + 2;
         bool isAvail = i < avail.size() && avail[i];
-        bool isPrimary = (d.x == 0 && d.y == 0);
-        COLORREF border = !isAvail ? colors.monitorInactiveBorder
-                        : isPrimary ? colors.monitorPrimaryBorder
-                                    : colors.monitorActiveBorder;
         if (isAvail) {
-            // Filled and outlined, like the main tiles: adjacent
-            // same-colour miniatures would otherwise merge into
-            // one blob and the arrangement would stop reading.
+            // Each miniature carries its display's own gradient
+            // colour - the same identity the main tiles use - with
+            // the bezel outline, so adjacent miniatures never merge
+            // into one blob and the arrangement keeps reading.
             D2DFillRounded(rt, tr, (float)Dpi(3),
-                           isPrimary ? colors.monitorPrimary
-                                     : colors.monitorActive);
-            D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
+                           ThemeGetTileGradient((int)i).top);
+            D2DStrokeRounded(rt, tr, (float)Dpi(3), colors.bezel, 1.0f);
         } else {
-            D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
+            D2DStrokeRounded(rt, tr, (float)Dpi(3),
+                             colors.monitorInactiveBorder, 1.0f);
         }
     }
 }
@@ -1465,9 +1625,9 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     GetClientRect(dis->hwndItem, &listRc);
     ID2D1RenderTarget* rt = D2DBegin(dis->hDC, listRc);
     if (!rt) return;
-    // The list's own background is the window background, so the
-    // empty area and the gaps between cards blend in.
-    D2DFillRectC(rt, rc, colors.bg);
+    // The rail is one glass surface: rows paint on glass, and the
+    // selected row is a tinted rounded highlight over it.
+    D2DFillRectC(rt, rc, colors.glass);
     int idx = (int)dis->itemID;
     if (idx < 0 || idx >= (int)g_profileCards.size()) {
         D2DEnd();
@@ -1476,43 +1636,38 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     const auto& card = g_profileCards[idx];
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
-    RECT cardRc = rc;
-    InflateRect(&cardRc, -Dpi(2), -Dpi(5));
-    D2DShadow(rt, cardRc, (float)Dpi(16));
-    COLORREF fill = selected ? BlendColor(colors.accent, colors.controlBg, 0.60)
-                             : colors.controlBg;
-    COLORREF edge = selected ? BlendColor(colors.accent, colors.controlBg, 0.20)
-                             : BlendColor(colors.controlBorder, colors.bg, 0.45);
-    D2DFillRounded(rt, cardRc, (float)Dpi(16), fill);
-    D2DStrokeRounded(rt, cardRc, (float)Dpi(16), edge, selected ? 2.0f : 1.0f);
+    RECT rowRc = rc;
+    InflateRect(&rowRc, -Dpi(5), -Dpi(3));
+    if (selected) {
+        D2DFillRounded(rt, rowRc, (float)Dpi(10),
+                       BlendColor(colors.accent, colors.glass, 0.84));
+        D2DStrokeRounded(rt, rowRc, (float)Dpi(10),
+                         BlendColor(colors.accent, colors.glass, 0.35), 1.0f);
+    }
 
-    // The arrangement occupies the card's upper area; the name sits
-    // in a strip at the bottom. Both scale with the card height,
-    // which WM_SIZE fits to the column.
-    RECT glyphRc = { cardRc.left + Dpi(26), cardRc.top + Dpi(10),
-                     cardRc.right - Dpi(12), cardRc.bottom - Dpi(38) };
-    if (glyphRc.bottom - glyphRc.top < Dpi(14))
-        glyphRc.bottom = glyphRc.top + Dpi(14);
+    // A rail row: the profile's arrangement miniature on the left,
+    // its name beside it, the availability dot at the right end.
+    int rowMidY = (rowRc.top + rowRc.bottom) / 2;
+    RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
+                     rowRc.left + Dpi(7) + Dpi(70), rowMidY + Dpi(20) };
     DrawArrangementGlyph(rt, glyphRc, card.displays, card.available);
-
-    IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(14),
-        selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
-    RECT nameRc = { cardRc.left + Dpi(8), cardRc.bottom - Dpi(32),
-                    cardRc.right - Dpi(8), cardRc.bottom - Dpi(4) };
-    D2DDrawText(rt, card.name, nameRc, nameFmt, colors.text);
-    if (nameFmt) nameFmt->Release();
 
     int availCount = 0;
     for (char a : card.available) if (a) availCount++;
     COLORREF dot = (availCount == (int)card.displays.size() && !card.displays.empty())
                    ? RGB(46, 160, 67) : RGB(219, 154, 26);
-    int dsz = Dpi(8);
-    // At the left end of the arrangement row, as in the sample.
-    RECT dotRc = { cardRc.left + Dpi(11),
-                   (glyphRc.top + glyphRc.bottom) / 2 - dsz / 2,
-                   cardRc.left + Dpi(11) + dsz,
-                   (glyphRc.top + glyphRc.bottom) / 2 - dsz / 2 + dsz };
+    int dsz = Dpi(7);
+    RECT dotRc = { rowRc.right - Dpi(10) - dsz, rowMidY - dsz / 2,
+                   rowRc.right - Dpi(10), rowMidY - dsz / 2 + dsz };
     D2DFillEllipse(rt, dotRc, dot);
+
+    IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(13),
+        selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+    RECT nameRc = { glyphRc.right + Dpi(8), rowRc.top,
+                    dotRc.left - Dpi(5), rowRc.bottom };
+    D2DDrawText(rt, card.name, nameRc, nameFmt, colors.text,
+                DWRITE_TEXT_ALIGNMENT_LEADING);
+    if (nameFmt) nameFmt->Release();
     D2DEnd();
 }
 
@@ -1628,10 +1783,10 @@ static void UpdateCardHeights() {
     if (!g_hProfileList) return;
     int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
     if (count <= 0) return;
-    RECT lrc;
-    GetClientRect(g_hProfileList, &lrc);
-    int h = (lrc.bottom - lrc.top) / count;
-    if (h < Dpi(66)) h = Dpi(66);
+    // Rail rows are a fixed height in the canvas design; the rail
+    // scrolls when the profiles outgrow it instead of stretching
+    // the rows to fill the column.
+    int h = Dpi(56);
     g_cardItemHeight = h;
     for (int i = 0; i < count; i++)
         SendMessageW(g_hProfileList, LB_SETITEMHEIGHT, i, h);
@@ -1705,14 +1860,14 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         GetClientRect(hwnd, &rc);
 
         const auto& colors = ThemeGetColors();
-        // No strip of its own: the status line sits directly on
-        // the window ground, as in the design sample.
-        FillRect(hdc, &rc, ThemeGetBgBrush());
+        // No strip of its own: the status line sits on the toolbar
+        // bar's glass, at the bar's right end.
+        FillRect(hdc, &rc, ThemeGetGlassBrush());
 
         if (ID2D1RenderTarget* rt = D2DBegin(hdc, rc)) {
             IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(13),
                 DWRITE_FONT_WEIGHT_NORMAL);
-            rc.left += Dpi(12);
+            rc.left += Dpi(4);
             D2DDrawText(rt, g_statusText, rc, fmt, colors.statusText,
                         DWRITE_TEXT_ALIGNMENT_LEADING);
             if (fmt) fmt->Release();
@@ -1733,11 +1888,21 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     GetClientRect(hwnd, &rc);
 
     const auto& colors = ThemeGetColors();
-    // The pane is the panel's surface: the arrangement sits on the
-    // white panel, drawn as flat tiles with no bezel rings.
+    // The pane is a slice of the stage: it paints the same
+    // diagonal gradient as the main window, mapped to main-window
+    // coordinates, so the screens float on one continuous ground.
     ID2D1RenderTarget* rt = D2DBegin(hdc, rc);
     if (!rt) return;
-    D2DFillRectC(rt, rc, colors.controlBg);
+    {
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        POINT origin = { wr.left, wr.top };
+        if (g_hMainWnd) MapWindowPoints(NULL, g_hMainWnd, &origin, 1);
+        RECT mrc = {};
+        if (g_hMainWnd) GetClientRect(g_hMainWnd, &mrc);
+        D2DFillStage(rt, rc, origin.x, origin.y,
+                     mrc.right - mrc.left, mrc.bottom - mrc.top);
+    }
 
     if (g_currentDisplays.empty()) {
         IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(14),
@@ -1792,7 +1957,7 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
-        D2DShadow(rt, boxRc, (float)Dpi(13));
+        D2DShadow(rt, boxRc, (float)Dpi(7));
         DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
@@ -2327,10 +2492,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
         if ((HWND)lParam == g_hProfileList) {
-            // The profile cards sit on the window background.
-            SetBkColor(hdc, colors.bg);
+            // The profile rail is one glass surface.
+            SetBkColor(hdc, colors.glass);
             SetTextColor(hdc, colors.text);
-            return (LRESULT)ThemeGetBgBrush();
+            return (LRESULT)ThemeGetGlassBrush();
         }
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
@@ -2395,61 +2560,71 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (W <= 0 || H <= 0) return 0;
 
         const int PAD = Dpi(14);
-        const int LEFT_W = Dpi(180);
         const int GAP = Dpi(6);
-        const int STATUS_H = Dpi(26);
-        const int BTN_H = Dpi(32);
-        const int HEADER_H = Dpi(40);
+        const int BTN_H = Dpi(34);
+        const int TOOL_H = Dpi(52);
 
-        int rightX = LEFT_W + PAD * 2;
+        // Canvas composition: a floating profile rail on the left,
+        // the arrangement stage filling the rest, and a floating
+        // toolbar bar along the bottom holding the name field, the
+        // buttons and the status line.
+        const int RAIL_W = Dpi(208);
+        int toolbarY = H - PAD - TOOL_H;
+        if (toolbarY < Dpi(200)) toolbarY = Dpi(200);
+        int rightX = PAD + RAIL_W + Dpi(16);
         int rightW = W - rightX - PAD;
         if (rightW < Dpi(200)) rightW = Dpi(200);
 
-        int contentBottom = H - STATUS_H;
-        int contentTop = PAD + HEADER_H;
-
-        // === Header: title, then gear and the window controls ===
-        // (The header title is painted in WM_PAINT, not a control.)
-        int capW = Dpi(38), capH = Dpi(30), capGap = Dpi(2);
+        // === Header chrome: gear and the window controls float ===
+        // on the stage at the top-right. (The title is a painted
+        // glass pill at the top-left, see WM_PAINT.)
+        int capW = Dpi(38), capH = Dpi(30), capGap = Dpi(4);
         int closeX = W - PAD - capW;
-        MoveWindow(g_hBtnClose, closeX, Dpi(5), capW, capH, TRUE);
-        MoveWindow(g_hBtnMax, closeX - capGap - capW, Dpi(5), capW, capH, TRUE);
-        MoveWindow(g_hBtnMin, closeX - 2 * (capGap + capW), Dpi(5), capW, capH, TRUE);
+        MoveWindow(g_hBtnClose, closeX, Dpi(10), capW, capH, TRUE);
+        MoveWindow(g_hBtnMax, closeX - capGap - capW, Dpi(10), capW, capH, TRUE);
+        MoveWindow(g_hBtnMin, closeX - 2 * (capGap + capW), Dpi(10), capW, capH, TRUE);
         MoveWindow(g_hBtnAdv, closeX - 2 * (capGap + capW) - Dpi(8) - Dpi(32),
-                   Dpi(6), Dpi(32), Dpi(28), TRUE);
+                   Dpi(11), Dpi(32), Dpi(28), TRUE);
+        SetRoundedRegion(g_hBtnClose, capW, capH, Dpi(8));
+        SetRoundedRegion(g_hBtnMax, capW, capH, Dpi(8));
+        SetRoundedRegion(g_hBtnMin, capW, capH, Dpi(8));
+        SetRoundedRegion(g_hBtnAdv, Dpi(32), Dpi(28), Dpi(8));
         InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === Left pane: the cards fill the whole column ===
-        int listY = contentTop;
-        int listH = contentBottom - PAD - listY;
-        if (listH < Dpi(50)) listH = Dpi(50);
-        MoveWindow(g_hProfileList, PAD, listY, LEFT_W, listH, TRUE);
+        // === The rail: profile rows on one glass surface ===
+        int railY = Dpi(56);
+        int railBottom = toolbarY - Dpi(12);
+        int railH = railBottom - railY;
+        if (railH < Dpi(60)) railH = Dpi(60);
+        MoveWindow(g_hProfileList, PAD, railY, RAIL_W, railH, TRUE);
+        SetRoundedRegion(g_hProfileList, RAIL_W, railH, Dpi(14));
+        g_railRect = { PAD, railY, PAD + RAIL_W, railY + railH };
 
-        // === Right pane, inside the white panel ===
-        int layoutY = contentTop;
-        int controlsH = BTN_H + GAP;
+        // === Stage column: arrangement, details, toolbar ===
         int detailTextH = Dpi(84);
-        // Small window: the layout and the details table take turns
-        // in the same area behind a tab switch, each with the full
-        // area, instead of stacking and squeezing both. A larger
-        // window stacks all three inside the panel: layout, the
-        // controls row, and the compact details list under them.
+        // Small window: the layout and the details take turns in
+        // the stage area behind a tab switch, each with the full
+        // area. A larger window stacks them: the arrangement, a
+        // floating details bar under it, and the toolbar below.
         bool tabbed = H < Dpi(560);
-        int areaY = layoutY;
-        int stackH = contentBottom - areaY - controlsH - PAD * 2;
-        int ctrlRowY;
+        int ctrlRowY = toolbarY + (TOOL_H - BTN_H) / 2;
+        g_detailRect = {};
         if (tabbed) {
-            int tabH = stackH;
+            int tabY = Dpi(14);
+            int tabH = toolbarY - Dpi(12) - tabY;
             if (tabH < Dpi(120)) tabH = Dpi(120);
-            MoveWindow(g_hTab, rightX, areaY, rightW, tabH, TRUE);
+            MoveWindow(g_hTab, rightX, tabY, rightW, tabH, TRUE);
             ShowWindow(g_hTab, SW_SHOW);
             RECT trc = { 0, 0, rightW, tabH };
             SendMessageW(g_hTab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
-            int dx = rightX + trc.left, dy = areaY + trc.top;
+            int dx = rightX + trc.left, dy = tabY + trc.top;
             int dw = trc.right - trc.left, dh = trc.bottom - trc.top;
             int sel = (int)SendMessageW(g_hTab, TCM_GETCURSEL, 0, 0);
             if (sel == 1) {
                 MoveWindow(g_hDetailsList, dx, dy, dw, dh, TRUE);
+                // The tab area is rectangular: drop the rounded
+                // region the stacked layout gave the list.
+                SetWindowRgn(g_hDetailsList, NULL, TRUE);
                 ShowWindow(g_hDetailsList, SW_SHOW);
                 ShowWindow(g_hLayout, SW_HIDE);
             } else {
@@ -2457,47 +2632,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ShowWindow(g_hLayout, SW_SHOW);
                 ShowWindow(g_hDetailsList, SW_HIDE);
             }
-            ctrlRowY = areaY + tabH + PAD;
         } else {
             ShowWindow(g_hTab, SW_HIDE);
             ShowWindow(g_hLayout, SW_SHOW);
             ShowWindow(g_hDetailsList, SW_SHOW);
-            int layoutH = stackH - detailTextH;
+            int detailY = toolbarY - Dpi(12) - detailTextH;
+            int layoutH = detailY - Dpi(12) - Dpi(14);
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
-            MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
-            ctrlRowY = layoutY + layoutH + PAD;
+            MoveWindow(g_hLayout, rightX, Dpi(14), rightW, layoutH, TRUE);
+            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
+            SetRoundedRegion(g_hDetailsList, rightW, detailTextH, Dpi(12));
+            g_detailRect = { rightX, detailY, rightX + rightW,
+                             detailY + detailTextH };
         }
 
-        // The panel wraps the whole right column: the tab/layout
-        // area, the controls row, and (stacked) the details list.
+        // The toolbar bar wraps the controls row and the status.
         g_panelRect.left = rightX - Dpi(12);
-        g_panelRect.top = areaY - Dpi(12);
+        g_panelRect.top = toolbarY - Dpi(5);
         g_panelRect.right = rightX + rightW + Dpi(12);
-        g_panelRect.bottom = ctrlRowY + BTN_H + Dpi(14);
+        g_panelRect.bottom = toolbarY + TOOL_H + Dpi(5);
 
-        // Controls row: [name input] | [Save] [Load] [Edit]
-        int btnW1 = Dpi(68);
-        int btnW2 = Dpi(76);
+        // Controls row inside the bar: [name] [Save] [Load] [Edit],
+        // with the status line at the bar's right end.
+        int statusW = Dpi(235);
+        int btnW1 = Dpi(72);
+        int btnW2 = Dpi(80);
         int btnGap = Dpi(6);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
         int inputX = rightX;
-        int buttonsX = rightX + rightW - buttonsW;
+        int buttonsX = rightX + rightW - statusW - Dpi(8) - buttonsW;
         int inputW = buttonsX - inputX - GAP;
         if (inputW < Dpi(80)) inputW = Dpi(80);
 
         MoveWindow(g_hEditProfileName, inputX, ctrlRowY, inputW, BTN_H, TRUE);
+        SetRoundedRegion(g_hEditProfileName, inputW, BTN_H, Dpi(10));
         MoveWindow(g_hBtnSave, buttonsX, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
-
-        // Details list, stacked mode only (in tabbed mode it lives
-        // inside the tab and was positioned above); the panel
-        // extends to wrap it.
-        if (!tabbed) {
-            int detailY = ctrlRowY + BTN_H + GAP;
-            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
-            g_panelRect.bottom = detailY + detailTextH + Dpi(12);
-        }
+        SetRoundedRegion(g_hBtnSave, btnW1, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnLoad, btnW1, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnEdit, btnW2, BTN_H, Dpi(10));
 
         UpdateCardHeights();
 
@@ -2516,8 +2690,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
         }
 
-        // Status bar
-        MoveWindow(g_hStatus, 0, H - STATUS_H, W, STATUS_H, TRUE);
+        // Status line, inside the toolbar bar at its right end.
+        MoveWindow(g_hStatus, rightX + rightW - statusW,
+                   toolbarY + (TOOL_H - Dpi(24)) / 2, statusW, Dpi(24), TRUE);
         return 0;
     }
     case WM_MEASUREITEM: {
@@ -2542,27 +2717,47 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_PAINT: {
         // Default painting first, then the overlays, all through
-        // Direct2D: the white panel behind the right-hand content,
-        // the header title (drawn, not a control - the borderless
-        // header has no caption for the system to typeset), and the
-        // name field's pill frame (the edit itself is borderless;
-        // its outline is drawn around it here, accent while it has
-        // focus). Child windows paint over all of it.
+        // Direct2D: the stage gradient over the whole window, the
+        // shadows under the floating glass surfaces (the rail, the
+        // details bar, the toolbar - the surfaces themselves are
+        // child windows or are painted here), the title pill at
+        // the top-left (drawn, not a control - the borderless
+        // header has no caption for the system to typeset), and
+        // the name field's frame (the edit itself is borderless;
+        // its outline is drawn around it here, accent while it
+        // has focus). Child windows paint over all of it.
         LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
         HDC hdc = GetDC(hwnd);
         const auto& colors = ThemeGetColors();
         RECT crc;
         GetClientRect(hwnd, &crc);
         if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
+            D2DFillStage(rt, crc, 0, 0, crc.right, crc.bottom);
+            if (g_railRect.right > g_railRect.left)
+                D2DShadow(rt, g_railRect, (float)Dpi(14));
+            if (g_detailRect.right > g_detailRect.left)
+                D2DShadow(rt, g_detailRect, (float)Dpi(12));
             if (g_panelRect.right > g_panelRect.left) {
-                D2DShadow(rt, g_panelRect, (float)Dpi(18));
-                D2DFillRounded(rt, g_panelRect, (float)Dpi(18), colors.controlBg);
-                D2DStrokeRounded(rt, g_panelRect, (float)Dpi(18),
-                    BlendColor(colors.controlBorder, colors.bg, 0.5), 1.0f);
+                D2DShadow(rt, g_panelRect, (float)Dpi(16));
+                D2DFillRounded(rt, g_panelRect, (float)Dpi(16), colors.glass);
+                D2DStrokeRounded(rt, g_panelRect, (float)Dpi(16),
+                    BlendColor(colors.controlBorder, colors.glass, 0.5), 1.0f);
             }
-            IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(20),
-                DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI Variable Display");
-            RECT titleRc = { Dpi(14), Dpi(7), Dpi(320), Dpi(35) };
+            // The title pill: a glass capsule with a monitor glyph.
+            RECT pill = { Dpi(14), Dpi(10), Dpi(14) + Dpi(148), Dpi(10) + Dpi(34) };
+            D2DShadow(rt, pill, (float)Dpi(17));
+            D2DFillRounded(rt, pill, (float)Dpi(17), colors.glass);
+            IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(15),
+                DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+            RECT iconRc = { pill.left + Dpi(13), pill.top,
+                            pill.left + Dpi(36), pill.bottom };
+            D2DDrawText(rt, L"\uE7F4", iconRc, iconFmt, colors.textDim,
+                        DWRITE_TEXT_ALIGNMENT_LEADING);
+            if (iconFmt) iconFmt->Release();
+            IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(15),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
+            RECT titleRc = { pill.left + Dpi(38), pill.top,
+                             pill.right - Dpi(8), pill.bottom };
             D2DDrawText(rt, L"Display", titleRc, titleFmt, colors.text,
                         DWRITE_TEXT_ALIGNMENT_LEADING);
             if (titleFmt) titleFmt->Release();
@@ -2571,7 +2766,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 GetWindowRect(g_hEditProfileName, &erc);
                 MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
                 InflateRect(&erc, Dpi(2), Dpi(2));
-                D2DStrokeRounded(rt, erc, (float)(erc.bottom - erc.top),
+                D2DStrokeRounded(rt, erc, (float)Dpi(12),
                     g_nameEditFocused ? colors.accent : colors.controlBorder,
                     1.0f);
             }

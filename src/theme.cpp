@@ -34,6 +34,10 @@ static const ThemeColors LIGHT = {
     /* statusBg */            RGB(243, 243, 246),
     /* statusBorder */        RGB(210, 210, 210),
     /* statusText */          RGB(60, 60, 60),
+    /* stageTop */            RGB(216, 229, 250),
+    /* stageBottom */         RGB(250, 231, 220),
+    /* glass */               RGB(255, 255, 255),
+    /* bezel */               RGB(24, 24, 30),
 };
 
 // Dark theme colors
@@ -56,12 +60,48 @@ static const ThemeColors DARK = {
     /* statusBg */            RGB(32, 32, 32),
     /* statusBorder */        RGB(60, 60, 60),
     /* statusText */          RGB(180, 180, 180),
+    /* stageTop */            RGB(23, 25, 43),
+    /* stageBottom */         RGB(44, 33, 41),
+    /* glass */               RGB(37, 37, 43),
+    /* bezel */               RGB(6, 6, 8),
 };
+
+// Per-display screen gradients for the canvas design: aurora-like
+// pairs (indigo, teal-to-pink, peach-to-violet, mint-to-blue,
+// rose-to-purple, sky-to-green). The dark set is the same hues
+// lowered. A display's slot is its index in the arrangement.
+static const TileGradient TILE_GRADIENTS_LIGHT[] = {
+    { RGB(106, 123, 240), RGB(74, 63, 184) },
+    { RGB(31, 158, 143),  RGB(217, 139, 184) },
+    { RGB(242, 165, 107), RGB(143, 111, 216) },
+    { RGB(87, 201, 163),  RGB(125, 155, 224) },
+    { RGB(224, 104, 138), RGB(122, 79, 208) },
+    { RGB(63, 143, 210),  RGB(53, 181, 138) },
+};
+static const TileGradient TILE_GRADIENTS_DARK[] = {
+    { RGB(76, 88, 172),  RGB(53, 45, 132) },
+    { RGB(22, 114, 103), RGB(156, 100, 132) },
+    { RGB(174, 119, 77), RGB(103, 80, 156) },
+    { RGB(63, 145, 117), RGB(90, 112, 161) },
+    { RGB(161, 75, 99),  RGB(88, 57, 150) },
+    { RGB(45, 103, 151), RGB(38, 130, 99) },
+};
+
+const TileGradient& ThemeGetTileGradient(int slot) {
+    const int n = (int)(sizeof(TILE_GRADIENTS_LIGHT) / sizeof(TILE_GRADIENTS_LIGHT[0]));
+    int i = slot % n;
+    if (i < 0) i += n;
+    return (g_theme == AppTheme::Dark) ? TILE_GRADIENTS_DARK[i]
+                                       : TILE_GRADIENTS_LIGHT[i];
+}
+
+static HBRUSH s_glassBrush = NULL;
 
 static void InvalidateBrushes() {
     if (s_bgBrush) { DeleteObject(s_bgBrush); s_bgBrush = NULL; }
     if (s_controlBgBrush) { DeleteObject(s_controlBgBrush); s_controlBgBrush = NULL; }
     if (s_statusBgBrush) { DeleteObject(s_statusBgBrush); s_statusBgBrush = NULL; }
+    if (s_glassBrush) { DeleteObject(s_glassBrush); s_glassBrush = NULL; }
 }
 
 void ThemeInit() {
@@ -127,6 +167,13 @@ HBRUSH ThemeGetStatusBgBrush() {
         s_statusBgBrush = CreateSolidBrush(ThemeGetColors().statusBg);
     }
     return s_statusBgBrush;
+}
+
+HBRUSH ThemeGetGlassBrush() {
+    if (!s_glassBrush) {
+        s_glassBrush = CreateSolidBrush(ThemeGetColors().glass);
+    }
+    return s_glassBrush;
 }
 
 void ThemeCleanup() {
