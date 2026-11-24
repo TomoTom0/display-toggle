@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cwctype>
+#include <algorithm>
 #include <shellapi.h>
 #include "display_toggle_core.h"
 #include "coord_util.h"
@@ -216,6 +217,178 @@ bool LoadSavedState(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
     return true;
 }
 
+// The monitor name recorded in an EDID block: the detailed
+// descriptor tagged 0xFC, space/newline padded ASCII.
+static std::wstring EdidNameFromBytes(const BYTE* edid, DWORD size) {
+    if (size < 128) return L"";
+    for (int off = 54; off + 18 <= (int)size && off < 126; off += 18) {
+        if (edid[off] == 0 && edid[off + 1] == 0 && edid[off + 2] == 0 &&
+            edid[off + 3] == 0xFC) {
+            std::wstring name;
+            for (int i = off + 5; i < off + 18; i++) {
+                if (edid[i] == 0x0A || edid[i] == 0) break;
+                name.push_back((wchar_t)edid[i]);
+            }
+            while (!name.empty() && name.back() == L' ') name.pop_back();
+            return name;
+        }
+    }
+    return L"";
+}
+
+// The EDID name under one Enum\DISPLAY instance key (its
+// "Device Parameters" subkey holds the EDID).
+static std::wstring EdidNameInInstance(HKEY instancesKey,
+                                       const std::wstring& instance) {
+    HKEY key = nullptr;
+    std::wstring sub = instance + L"\\Device Parameters";
+    if (RegOpenKeyExW(instancesKey, sub.c_str(), 0, KEY_READ, &key) !=
+        ERROR_SUCCESS)
+        return L"";
+    BYTE edid[512];
+    DWORD size = sizeof(edid);
+    DWORD type = 0;
+    LONG st = RegQueryValueExW(key, L"EDID", nullptr, &type, edid, &size);
+    RegCloseKey(key);
+    if (st != ERROR_SUCCESS || type != REG_BINARY) return L"";
+    return EdidNameFromBytes(edid, size);
+}
+
+// The connection part of a DISPLAY instance id: everything
+// before "&UID". Two registrations of the same monitor on the
+// same output share it.
+static std::wstring InstanceConnection(const std::wstring& instance) {
+    size_t pos = instance.find(L"&UID");
+    return pos == std::wstring::npos ? instance : instance.substr(0, pos);
+}
+
+// The monitor's model name from its EDID, via the registry
+// registration of its device path
+// (\\?\DISPLAY#ACR09A4#5&...#{guid} ->
+// Enum\DISPLAY\ACR09A4\5&...). The active path may use a
+// generic instance (MS_0001) whose EDID is synthetic and
+// nameless while the maker's registration of the same monitor
+// on the same connection holds the real EDID, so when the
+// path's own instance has no name, every registration on the
+// same connection is tried.
+static std::wstring EdidNameForDevicePath(const std::wstring& devicePath) {
+    std::wstring p = devicePath;
+    if (p.rfind(L"\\\\?\\", 0) == 0) p = p.substr(4);
+    size_t hash = p.find(L"#{");
+    if (hash != std::wstring::npos) p = p.substr(0, hash);
+    for (auto& c : p) if (c == L'#') c = L'\\';
+    // p is now DISPLAY\<vendor>\<instance>
+    size_t vslash = p.find(L'\\');
+    size_t islash = vslash == std::wstring::npos ? std::wstring::npos
+                                                 : p.find(L'\\', vslash + 1);
+    if (islash == std::wstring::npos) return L"";
+    std::wstring vendor = p.substr(vslash + 1, islash - vslash - 1);
+    std::wstring instance = p.substr(islash + 1);
+
+    HKEY disp = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY", 0,
+                      KEY_READ, &disp) != ERROR_SUCCESS)
+        return L"";
+
+    std::wstring name;
+    HKEY vendorKey = nullptr;
+    if (RegOpenKeyExW(disp, vendor.c_str(), 0, KEY_READ, &vendorKey) ==
+        ERROR_SUCCESS) {
+        name = EdidNameInInstance(vendorKey, instance);
+        if (name.empty()) {
+            // Same vendor, other instances (other connections
+            // of the same model share the model name).
+            wchar_t buf[256];
+            for (DWORD i = 0;; i++) {
+                DWORD len = 256;
+                if (RegEnumKeyExW(vendorKey, i, buf, &len, nullptr, nullptr,
+                                  nullptr, nullptr) != ERROR_SUCCESS)
+                    break;
+                if (buf != instance) {
+                    name = EdidNameInInstance(vendorKey, buf);
+                    if (!name.empty()) break;
+                }
+            }
+        }
+        RegCloseKey(vendorKey);
+    }
+    if (!name.empty()) {
+        RegCloseKey(disp);
+        return name;
+    }
+
+    // Cross-vendor: the registration on the same connection
+    // under the maker's own vendor key.
+    std::wstring conn = InstanceConnection(instance);
+    wchar_t vbuf[256];
+    for (DWORD vi = 0;; vi++) {
+        DWORD vlen = 256;
+        if (RegEnumKeyExW(disp, vi, vbuf, &vlen, nullptr, nullptr, nullptr,
+                          nullptr) != ERROR_SUCCESS)
+            break;
+        if (vbuf == vendor) continue;
+        HKEY vk = nullptr;
+        if (RegOpenKeyExW(disp, vbuf, 0, KEY_READ, &vk) != ERROR_SUCCESS)
+            continue;
+        wchar_t ibuf[256];
+        for (DWORD ii = 0;; ii++) {
+            DWORD ilen = 256;
+            if (RegEnumKeyExW(vk, ii, ibuf, &ilen, nullptr, nullptr, nullptr,
+                              nullptr) != ERROR_SUCCESS)
+                break;
+            if (InstanceConnection(ibuf) == conn) {
+                name = EdidNameInInstance(vk, ibuf);
+                if (!name.empty()) break;
+            }
+        }
+        RegCloseKey(vk);
+        if (!name.empty()) break;
+    }
+    RegCloseKey(disp);
+    return name;
+}
+
+// The name a display is shown and matched by, best source
+// first: the CCD target name; if that comes back empty - some
+// connectors return an empty friendly name for a healthy
+// monitor, which left the display nameless and broke profile
+// matching by name - the EDID model name; then the monitor's
+// device string via the path's GDI name; finally the GDI name
+// itself. A display always gets a label.
+static std::wstring BestFriendlyName(const DISPLAYCONFIG_PATH_INFO& path) {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
+    targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    targetName.header.size = sizeof(targetName);
+    targetName.header.adapterId = path.targetInfo.adapterId;
+    targetName.header.id = path.targetInfo.id;
+    std::wstring devicePath;
+    if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
+        if (targetName.monitorFriendlyDeviceName[0])
+            return targetName.monitorFriendlyDeviceName;
+        devicePath = targetName.monitorDevicePath;
+    }
+    if (!devicePath.empty()) {
+        std::wstring name = EdidNameForDevicePath(devicePath);
+        if (!name.empty()) return name;
+    }
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName = {};
+    srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    srcName.header.size = sizeof(srcName);
+    srcName.header.adapterId = path.sourceInfo.adapterId;
+    srcName.header.id = path.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS) {
+        DISPLAY_DEVICEW mon = {};
+        mon.cb = sizeof(mon);
+        if (EnumDisplayDevicesW(srcName.viewGdiDeviceName, 0, &mon, 0) &&
+            mon.DeviceString[0]) {
+            return mon.DeviceString;
+        }
+        return srcName.viewGdiDeviceName;
+    }
+    return L"Unknown";
+}
+
 int ListDisplays() {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
@@ -232,16 +405,7 @@ int ListDisplays() {
     for (UINT32 i = 0; i < pathCount; ++i) {
         if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
 
-        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        targetName.header.size = sizeof(targetName);
-        targetName.header.adapterId = paths[i].targetInfo.adapterId;
-        targetName.header.id = paths[i].targetInfo.id;
-
-        std::wstring friendlyName = L"Unknown";
-        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-            friendlyName = targetName.monitorFriendlyDeviceName;
-        }
+        std::wstring friendlyName = BestFriendlyName(paths[i]);
 
         DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
         sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
@@ -379,17 +543,7 @@ int SaveProfile(const std::wstring& name) {
     // Get friendly names for active paths
     std::vector<std::wstring> friendlyNames;
     for (auto& p : activePaths) {
-        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        targetName.header.size = sizeof(targetName);
-        targetName.header.adapterId = p.targetInfo.adapterId;
-        targetName.header.id = p.targetInfo.id;
-
-        std::wstring fn = L"Unknown";
-        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-            fn = targetName.monitorFriendlyDeviceName;
-        }
-        friendlyNames.push_back(fn);
+        friendlyNames.push_back(BestFriendlyName(p));
     }
 
     std::wstring filepath = GetProfilePath(name);
@@ -1164,19 +1318,16 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
     std::vector<std::wstring> names(pathCount);
 
     for (UINT32 i = 0; i < pathCount; i++) {
-        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        targetName.header.size = sizeof(targetName);
-        targetName.header.adapterId = paths[i].targetInfo.adapterId;
-        targetName.header.id = paths[i].targetInfo.id;
+        names[i] = BestFriendlyName(paths[i]);
 
-        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-            names[i] = targetName.monitorFriendlyDeviceName;
-        }
-
+        // Only displays that are actually on belong in the
+        // current list. Inactive paths for remembered monitors
+        // used to be kept when they had a name; they piled up
+        // at the origin with no position, shifting every real
+        // display's index (tiles numbered 10, 13, 14) and
+        // exposing the stage's bounds to stale sizes.
         bool isActive = (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
-        bool hasRealMonitor = !names[i].empty() && names[i] != L"Unknown";
-        if (!isActive && !hasRealMonitor) continue;
+        if (!isActive) continue;
 
         TargetKey key;
         key.adapter = ((int64_t)paths[i].targetInfo.adapterId.HighPart << 32)
@@ -1255,6 +1406,15 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
 
         result.push_back(info);
     }
+
+    // Visual order - rows top to bottom, left to right within
+    // a row - so the index a display is referred by (the tile
+    // number, the CLI's #) matches where it sits.
+    std::sort(result.begin(), result.end(),
+              [](const DisplayInfo& a, const DisplayInfo& b) {
+                  if (a.y != b.y) return a.y < b.y;
+                  return a.x < b.x;
+              });
 
     return result;
 }
