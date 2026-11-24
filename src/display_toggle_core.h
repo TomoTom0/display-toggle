@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <vector>
 #include <string>
+#include "coord_util.h"
 
 std::wstring GetDataDir();
 
@@ -33,6 +34,10 @@ struct DisplayInfo {
     std::wstring friendlyName;
     LONG x, y;
     LONG width, height;
+    // Identity of the display target, so different views (main
+    // list, layout editor) can number the same monitor the same
+    // way even when their enumeration orders differ.
+    TargetKey key;
 };
 
 std::vector<DisplayInfo> GetProfileDisplayList(const std::wstring& name);

@@ -902,11 +902,19 @@ static int ResolveActiveTarget(const std::vector<DISPLAYCONFIG_PATH_INFO>& allPa
         }
     }
 
-    // GDI device name form.
+    // GDI device name form. The bare DISPLAY<n> form counts only
+    // when the suffix is entirely numeric; anything else that
+    // merely starts with "Display" (e.g. a "DisplayLink" friendly
+    // name) must fall through to friendly-name matching.
     std::wstring gdiSpec = spec;
     if (gdiSpec.find(L'\\') == std::wstring::npos && gdiSpec.size() > 7 &&
-        iequals(gdiSpec.substr(0, 7), L"DISPLAY"))
-        gdiSpec = L"\\\\.\\" + gdiSpec;
+        iequals(gdiSpec.substr(0, 7), L"DISPLAY")) {
+        bool numericSuffix = true;
+        for (size_t k = 7; k < gdiSpec.size(); k++)
+            if (!iswdigit(gdiSpec[k])) { numericSuffix = false; break; }
+        if (numericSuffix)
+            gdiSpec = L"\\\\.\\" + gdiSpec;
+    }
     if (gdiSpec.find(L'\\') != std::wstring::npos) {
         std::map<TargetKey, const Candidate*> byTarget;
         for (auto& c : active)
@@ -1121,6 +1129,9 @@ std::vector<DisplayInfo> GetProfileDisplayList(const std::wstring& name) {
         if (!(paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
         DisplayInfo info = {};
         info.friendlyName = (i < names.size()) ? names[i] : L"Unknown";
+        info.key.adapter = ((int64_t)paths[i].targetInfo.adapterId.HighPart << 32)
+                           | (uint32_t)paths[i].targetInfo.adapterId.LowPart;
+        info.key.id = paths[i].targetInfo.id;
 
         if (paths[i].sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
             paths[i].sourceInfo.modeInfoIdx < modes.size()) {
@@ -1195,6 +1206,7 @@ std::vector<DisplayInfo> GetCurrentDisplayList() {
     for (auto& [key, pathIdx] : targetMap) {
         DisplayInfo info = {};
         info.friendlyName = names[pathIdx];
+        info.key = key;
         bool isActive = (paths[pathIdx].flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
 
         // For active monitors, use CCD source mode for position and resolution

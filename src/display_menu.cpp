@@ -117,6 +117,7 @@ static void ReapplyFonts() {
     if (g_hLblLayout) SendMessageW(g_hLblLayout, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
     if (g_hLblDetails) SendMessageW(g_hLblDetails, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
     if (g_hStatus) SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
 
 // --- Control helpers ---
@@ -169,6 +170,16 @@ static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h)
     return edit;
 }
 
+// The details list's colours are assigned explicitly (it does not
+// inherit them through WM_CTLCOLOR*), so they must be reapplied
+// whenever the theme changes, not only at creation.
+static void ApplyDetailsListColors(HWND lv) {
+    const auto& colors = ThemeGetColors();
+    ListView_SetBkColor(lv, colors.controlBg);
+    ListView_SetTextBkColor(lv, colors.controlBg);
+    ListView_SetTextColor(lv, colors.text);
+}
+
 // Details as a report list with real columns (# / Name / Resolution /
 // Position), replacing the multiline text box that dumped formatted
 // strings. Column widths other than Name are fixed; Name stretches
@@ -179,10 +190,7 @@ static HWND CreateDetailsList(HWND parent, int id, int x, int y, int w, int h) {
         LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(lv);
-    const auto& colors = ThemeGetColors();
-    ListView_SetBkColor(lv, colors.controlBg);
-    ListView_SetTextBkColor(lv, colors.controlBg);
-    ListView_SetTextColor(lv, colors.text);
+    ApplyDetailsListColors(lv);
     struct { const wchar_t* title; int width; } cols[] = {
         { L"#", 30 }, { L"Name", 150 }, { L"Resolution", 85 }, { L"Position", 85 },
     };
@@ -211,6 +219,12 @@ struct EditorState {
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     std::vector<std::wstring> names;
     std::wstring profileName;
+    // The # identifier shown for each path, taken from the main
+    // window's numbering of the same targets (see IDM_EDIT_LAYOUT).
+    // The editor enumerates in target-key order and also keeps
+    // inactive monitors, so its own loop index would number the
+    // same monitor differently from the main view.
+    std::vector<int> displayIndices;
 
     // per-monitor display rects
     struct MonitorRect {
@@ -447,6 +461,16 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
         nameRc.right -= Dpi(6);
         nameRc.top += innerH / 6;
         nameRc.bottom = nameRc.top + (innerH / 3 > Dpi(16) ? innerH / 3 : Dpi(16));
+        // The corner badges are painted after the text. When the
+        // name line passes through a badge's vertical span, keep
+        // the line's ends clear of it so the badge never covers
+        // the identifying text on narrow tiles.
+        if (nameRc.top < box.top + Dpi(20)) {
+            if (isPrimary && nameRc.left < box.left + Dpi(22))
+                nameRc.left = box.left + Dpi(22);
+            if (nameRc.right > box.right - Dpi(26))
+                nameRc.right = box.right - Dpi(26);
+        }
         DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         HFONT hSmall = CreateFontW(-Dpi(10), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
@@ -466,9 +490,15 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
         DeleteObject(hSmall);
     } else {
         // Too short for two lines: the name line alone, centred.
+        // The line spans the badges' vertical span, so keep its
+        // ends clear of them as in the two-line case.
         RECT oneRc = scr;
         oneRc.left += Dpi(6);
         oneRc.right -= Dpi(6);
+        if (isPrimary && oneRc.left < box.left + Dpi(22))
+            oneRc.left = box.left + Dpi(22);
+        if (oneRc.right > box.right - Dpi(26))
+            oneRc.right = box.right - Dpi(26);
         DrawTextW(hdc, label.c_str(), -1, &oneRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     SelectObject(hdc, hOldF);
@@ -520,7 +550,9 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
 
         RECT boxRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
-        DrawMonitorTile(hdc, boxRc, (int)i, tileName, mr.width, mr.height,
+        int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
+                      ? state.displayIndices[i] : (int)i;
+        DrawMonitorTile(hdc, boxRc, dispIdx, tileName, mr.width, mr.height,
                         colors.monitorInactive, colors.monitorInactiveBorder,
                         1, true, false, colors.textDim, colors.textDim);
     }
@@ -555,7 +587,9 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
 
         RECT boxRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
-        DrawMonitorTile(hdc, boxRc, (int)i, tileName, mr.width, mr.height,
+        int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
+                      ? state.displayIndices[i] : (int)i;
+        DrawMonitorTile(hdc, boxRc, dispIdx, tileName, mr.width, mr.height,
                         bgColor, borderColor, borderWidth, false, isPrimary,
                         colors.text, colors.textDim);
     }
@@ -570,7 +604,9 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         size_t si = (size_t)state.selectedIndex;
         auto& smr = state.monitorRects[si];
         std::wstring selName = (si < state.names.size()) ? state.names[si] : L"Unknown";
-        hint = L"#" + std::to_wstring(si) + L" " + selName + L"  " +
+        int dispIdx = (si < state.displayIndices.size() && state.displayIndices[si] >= 0)
+                      ? state.displayIndices[si] : (int)si;
+        hint = L"#" + std::to_wstring(dispIdx) + L" " + selName + L"  " +
                std::to_wstring(smr.width) + L"x" + std::to_wstring(smr.height) +
                L"  -  " + hint;
     }
@@ -1650,7 +1686,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // in the same area); created before the two panes so they
         // stay above it, and shown only in tabbed mode by WM_SIZE.
         g_hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
-            WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 100, 100, hwnd,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP, 0, 0, 100, 100, hwnd,
             (HMENU)(intptr_t)IDC_TAB_MAIN, g_hInst, NULL);
         SetFont(g_hTab);
         {
@@ -1711,6 +1747,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_SETTINGCHANGE: {
         if (ThemeHandleSettingChange(lParam)) {
             ThemeApplyDarkTitleBar(hwnd);
+            if (g_hDetailsList) ApplyDetailsListColors(g_hDetailsList);
             InvalidateRect(hwnd, NULL, TRUE);
             // Invalidate child windows
             EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
@@ -1856,6 +1893,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
         }
         if (g_hDetailsList) {
+            // Reapply every column width at the current DPI (this
+            // runs on WM_DPICHANGED too, via the re-layout): the
+            // fixed columns were sized at creation and would
+            // otherwise keep the old scaling.
+            ListView_SetColumnWidth(g_hDetailsList, 0, Dpi(30));
+            ListView_SetColumnWidth(g_hDetailsList, 2, Dpi(85));
+            ListView_SetColumnWidth(g_hDetailsList, 3, Dpi(85));
             RECT lrc;
             GetClientRect(g_hDetailsList, &lrc);
             int nameW = (lrc.right - lrc.left) - Dpi(30) - Dpi(85) - Dpi(85) - Dpi(6);
@@ -2060,6 +2104,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 es->paths = std::move(filteredPaths);
                 es->names = std::move(filteredNames);
+            }
+
+            // Number the editor's monitors with the main window's
+            // identifiers for the same targets, so a display keeps
+            // its # across both views. Editor-only entries
+            // (inactive displays the main list omits) continue the
+            // numbering after the main list.
+            {
+                std::map<TargetKey, int> mainIndex;
+                for (size_t i = 0; i < g_currentDisplays.size(); i++)
+                    mainIndex[g_currentDisplays[i].key] = (int)i;
+                int nextExtra = (int)g_currentDisplays.size();
+                es->displayIndices.assign(es->paths.size(), -1);
+                for (size_t i = 0; i < es->paths.size(); i++) {
+                    TargetKey key;
+                    key.adapter = ((int64_t)es->paths[i].targetInfo.adapterId.HighPart << 32)
+                                  | (uint32_t)es->paths[i].targetInfo.adapterId.LowPart;
+                    key.id = es->paths[i].targetInfo.id;
+                    auto it = mainIndex.find(key);
+                    es->displayIndices[i] = (it != mainIndex.end()) ? it->second : nextExtra++;
+                }
             }
 
             EnableWindow(g_hMainWnd, FALSE);
