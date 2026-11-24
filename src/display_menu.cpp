@@ -88,6 +88,7 @@ static HWND g_hBtnClose;
 // top, the profile rail, and the details bar.
 static RECT g_panelRect = {};
 static RECT g_headerRect = {};
+static RECT g_statusRect = {};
 static RECT g_railRect = {};
 static RECT g_detailRect = {};
 // Profile-card row height (already DPI-scaled), fitted by WM_SIZE
@@ -471,7 +472,9 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     bool focused = (dis->itemState & ODS_FOCUS) != 0;
-    bool accent = (id == IDC_BTN_SAVE);
+    // All three action buttons are uniform white pills, as in
+    // the chosen design - Save is not singled out in blue.
+    bool accent = false;
     // Header chrome (gear and the window controls) sits directly
     // on the window ground: no box of its own, just the glyph.
     bool chrome = (id == IDC_BTN_ADV || id == IDC_BTN_MIN ||
@@ -1913,14 +1916,23 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         GetClientRect(hwnd, &rc);
 
         const auto& colors = ThemeGetColors();
-        // No strip of its own: the status line sits on the toolbar
-        // bar's glass, at the bar's right end.
-        FillRect(hdc, &rc, ThemeGetGlassBrush());
+        // The status is a soft green-tinted pill at the toolbar's
+        // right end, with a green dot before the text - the form
+        // it has in the chosen design. (The window itself carries
+        // the pill's rounded region, set in WM_SIZE.)
+        COLORREF tint = BlendColor(RGB(46, 160, 90), colors.glass, 0.86f);
+        HBRUSH tintBrush = CreateSolidBrush(tint);
+        FillRect(hdc, &rc, tintBrush);
+        DeleteObject(tintBrush);
 
         if (ID2D1RenderTarget* rt = D2DBegin(hdc, rc)) {
-            IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(13),
+            int dotD = Dpi(9);
+            RECT dot = { Dpi(11), (rc.bottom - dotD) / 2,
+                         Dpi(11) + dotD, (rc.bottom + dotD) / 2 };
+            D2DFillEllipse(rt, dot, RGB(46, 160, 90));
+            IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(12),
                 DWRITE_FONT_WEIGHT_NORMAL);
-            rc.left += Dpi(4);
+            rc.left += Dpi(26);
             D2DDrawText(rt, g_statusText, rc, fmt, colors.statusText,
                         DWRITE_TEXT_ALIGNMENT_LEADING);
             if (fmt) fmt->Release();
@@ -2621,20 +2633,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const int BTN_H = Dpi(34);
         const int TOOL_H = Dpi(52);
 
-        // Composition: a header bar across the top carrying the
-        // window controls; below it the profile column on the
-        // left and the arrangement stage on the right; a plain
-        // status line at the very bottom. The profile actions
-        // live in the profile column, under the list they act on:
-        // the name field at the column's full width, the buttons
-        // in their own row under it. Nothing is exiled to a
-        // floating bottom bar, and the name field's width never
-        // depends on the window's width.
+        // Composition, as in the chosen design: a header bar
+        // across the top with the title and the window controls;
+        // a compact floating glass card on the left holding the
+        // profiles, sized to its rows; the arrangement stage on
+        // the right; and a floating glass toolbar pill along the
+        // bottom holding the name field, the buttons and the
+        // status pill.
         const int RAIL_W = Dpi(208);
         const int HEADER_H = Dpi(46);
-        const int STATUS_H = Dpi(26);
         int contentY = HEADER_H + Dpi(12);
-        int contentBottom = H - STATUS_H - Dpi(6);
+        int contentBottom = H - Dpi(14);
         int rightX = PAD + RAIL_W + Dpi(16);
         int rightW = W - rightX - PAD;
         if (rightW < Dpi(200)) rightW = Dpi(200);
@@ -2656,44 +2665,72 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetRoundedRegion(g_hBtnAdv, Dpi(32), Dpi(28), Dpi(8));
         InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === Profile column: the list fills it. ===
-        int listH = contentBottom - contentY;
+        // === The profile card: a compact floating glass card, ===
+        // sized to its rows (fixed-height rows; the card scrolls
+        // internally only when the profiles outgrow the window).
+        int railTop = contentY + Dpi(18);
+        int pillH = Dpi(52);
+        int pillY = contentBottom - pillH;
+        // Normalise the row heights first: the card is sized
+        // from g_cardItemHeight, which starts at a larger
+        // creation-time value - sizing from that would leave the
+        // card believing it overflows, with a scrollbar showing.
+        UpdateCardHeights();
+        int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
+        if (count <= 0) count = 1;
+        int listH = count * g_cardItemHeight + Dpi(14);
+        int listMax = pillY - Dpi(14) - railTop;
+        if (listH > listMax) listH = listMax;
         if (listH < Dpi(60)) listH = Dpi(60);
-        MoveWindow(g_hProfileList, PAD, contentY, RAIL_W, listH, TRUE);
+        MoveWindow(g_hProfileList, PAD, railTop, RAIL_W, listH, TRUE);
         SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(14));
-        g_railRect = { PAD, contentY, PAD + RAIL_W, contentBottom };
-        g_panelRect = {};
+        g_railRect = { PAD, railTop, PAD + RAIL_W, railTop + listH };
 
-        // === Stage: the arrangement, and under it the action ===
-        // row - the name field and the buttons, right-aligned so
-        // the buttons end at the bottom-right, where action
-        // buttons belong. A plain row on the stage, no bar.
+        // === Stage: the arrangement, above the toolbar pill. ===
         g_detailRect = {};
         ShowWindow(g_hTab, SW_HIDE);
         ShowWindow(g_hDetailsList, SW_HIDE);
         ShowWindow(g_hLayout, SW_SHOW);
-        int btnRowY = contentBottom - BTN_H;
         {
-            int layoutH = btnRowY - Dpi(10) - contentY;
+            int layoutH = pillY - Dpi(12) - contentY;
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
             MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
         }
+
+        // === The toolbar pill along the bottom: [name field] ===
+        // [Save] [Load] [Edit] [status pill], floating on the
+        // ground with the panel's shadow and glass (WM_PAINT).
+        int pillX = PAD - Dpi(2);
+        int pillRight = W - PAD + Dpi(2);
+        g_panelRect = { pillX, pillY - Dpi(5), pillRight, pillY + pillH + Dpi(5) };
+        int btnRowY = pillY + (pillH - BTN_H) / 2;
         int btnGap = Dpi(6);
         int btnW1 = Dpi(72);
         int btnW2 = Dpi(80);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
-        int nameW = Dpi(220);
-        int groupX = rightX + rightW - (nameW + GAP + buttonsW);
-        if (groupX < rightX) groupX = rightX;
-        int buttonsX = groupX + nameW + GAP;
-        MoveWindow(g_hEditProfileName, groupX, btnRowY, nameW, BTN_H, TRUE);
-        SetRoundedRegion(g_hEditProfileName, nameW, BTN_H, Dpi(10));
+        int statusW = Dpi(196);
+        int statusX = pillRight - Dpi(12) - statusW;
+        int buttonsX = statusX - Dpi(8) - buttonsW;
+        int fieldX = pillX + Dpi(12);
+        int fieldW = buttonsX - btnGap - fieldX;
+        if (fieldW < Dpi(80)) {
+            // Narrow window: the status pill gives up width
+            // before the name field is squeezed.
+            statusW = Dpi(150);
+            statusX = pillRight - Dpi(12) - statusW;
+            buttonsX = statusX - Dpi(8) - buttonsW;
+            fieldW = buttonsX - btnGap - fieldX;
+            if (fieldW < Dpi(60)) fieldW = Dpi(60);
+        }
+        MoveWindow(g_hEditProfileName, fieldX, btnRowY, fieldW, BTN_H, TRUE);
+        SetRoundedRegion(g_hEditProfileName, fieldW, BTN_H, Dpi(10));
         MoveWindow(g_hBtnSave, buttonsX, btnRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, btnRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, btnRowY, btnW2, BTN_H, TRUE);
         SetRoundedRegion(g_hBtnSave, btnW1, BTN_H, Dpi(10));
         SetRoundedRegion(g_hBtnLoad, btnW1, BTN_H, Dpi(10));
         SetRoundedRegion(g_hBtnEdit, btnW2, BTN_H, Dpi(10));
+        g_statusRect = { statusX, btnRowY, statusX + statusW, btnRowY + BTN_H };
 
         UpdateCardHeights();
 
@@ -2712,8 +2749,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
         }
 
-        // Status line: a plain strip along the very bottom.
-        MoveWindow(g_hStatus, PAD, H - STATUS_H, W - 2 * PAD, Dpi(20), TRUE);
+        // Status pill, at the toolbar pill's right end.
+        MoveWindow(g_hStatus, g_statusRect.left, g_statusRect.top,
+                   g_statusRect.right - g_statusRect.left,
+                   g_statusRect.bottom - g_statusRect.top, TRUE);
+        SetRoundedRegion(g_hStatus, g_statusRect.right - g_statusRect.left,
+                         g_statusRect.bottom - g_statusRect.top, Dpi(17));
         return 0;
     }
     case WM_MEASUREITEM: {
