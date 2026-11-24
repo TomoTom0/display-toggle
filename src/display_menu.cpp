@@ -1084,6 +1084,17 @@ static void GeneratePresentDefaultName() {
     SetWindowTextW(g_hEditProfileName, buf);
 }
 
+// Re-run the main window's child layout at its current size, so
+// the layout pane re-fits itself when the displayed set changes
+// (its height depends on the arrangement's aspect ratio).
+static void RelayoutMain() {
+    if (!g_hMainWnd) return;
+    RECT rc;
+    GetClientRect(g_hMainWnd, &rc);
+    SendMessageW(g_hMainWnd, WM_SIZE, SIZE_RESTORED,
+                 MAKELPARAM(rc.right - rc.left, rc.bottom - rc.top));
+}
+
 static void SelectPresent() {
     g_isPresentSelected = true;
     g_selectedProfile.clear();
@@ -1094,6 +1105,7 @@ static void SelectPresent() {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, FALSE);
     EnableWindow(g_hBtnEdit, FALSE);
+    RelayoutMain();
 }
 
 static void SelectProfile(const std::wstring& name) {
@@ -1107,6 +1119,7 @@ static void SelectProfile(const std::wstring& name) {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, loadable);
     EnableWindow(g_hBtnEdit, TRUE);
+    RelayoutMain();
 }
 
 // --- Menu bar creation ---
@@ -1210,91 +1223,26 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     int offX = pad + (int)((drawW - totalW * scale) / 2);
     int offY = pad + (int)((drawH - totalH * scale) / 2);
 
-    // Centres and sizes first. A strictly proportional box for a much
-    // smaller display is too small to identify, so a minimum size is
-    // enforced around its centre - the same compromise the OS display
-    // settings make.
-    struct Box { int cx, cy, mw, mh; };
-    std::vector<Box> boxes;
-    for (auto& d : g_currentDisplays) {
-        int pw = (int)(d.width * scale);
-        int ph = (int)(d.height * scale);
-        Box b;
-        b.cx = offX + (int)((d.x - minX) * scale) + pw / 2;
-        b.cy = offY + (int)((d.y - minY) * scale) + ph / 2;
-        b.mw = pw < Dpi(84) ? Dpi(84) : pw;
-        b.mh = ph < Dpi(46) ? Dpi(46) : ph;
-        boxes.push_back(b);
-    }
-    // A grown box must not swallow its neighbour: cap each box at the
-    // midpoint towards any neighbour whose real range overlaps on the
-    // other axis, so tiles can touch but never overlap.
-    for (size_t i = 0; i < boxes.size(); i++) {
-        auto& di = g_currentDisplays[i];
-        for (size_t j = 0; j < boxes.size(); j++) {
-            if (i == j) continue;
-            auto& dj = g_currentDisplays[j];
-            bool yOverlap = di.y < dj.y + dj.height && dj.y < di.y + di.height;
-            bool xOverlap = di.x < dj.x + dj.width && dj.x < di.x + di.width;
-            if (yOverlap && boxes[j].cx != boxes[i].cx) {
-                int dist = boxes[j].cx - boxes[i].cx;
-                if (dist < 0) dist = -dist;
-                if (boxes[i].mw > dist - 1) boxes[i].mw = dist - 1;
-            }
-            if (xOverlap && boxes[j].cy != boxes[i].cy) {
-                int dist = boxes[j].cy - boxes[i].cy;
-                if (dist < 0) dist = -dist;
-                if (boxes[i].mh > dist - 1) boxes[i].mh = dist - 1;
-            }
-        }
-        // Never cap a tile out of existence.
-        if (boxes[i].mw < Dpi(40)) boxes[i].mw = Dpi(40);
-        if (boxes[i].mh < Dpi(24)) boxes[i].mh = Dpi(24);
-    }
-
-    std::vector<RECT> rects;
-    for (auto& b : boxes) {
-        RECT r = { b.cx - b.mw / 2, b.cy - b.mh / 2,
-                   b.cx - b.mw / 2 + b.mw, b.cy - b.mh / 2 + b.mh };
-        rects.push_back(r);
-    }
-
-    // Fill: dead space that belongs to no display is an artefact of
-    // fitting a wide, short arrangement into the pane, not a property
-    // of the arrangement itself. Grow every tile in each direction
-    // until it meets a neighbour or the pane's edge, so adjacent
-    // displays touch and the arrangement fills its frame. Growth
-    // only ever stops AT an obstacle, so tiles can touch but never
-    // overlap; a few passes settle staggered layouts, where growing
-    // one tile widens the span another tile can grow across.
-    RECT fill = { Dpi(8), Dpi(8), rc.right - Dpi(8), rc.bottom - Dpi(8) };
-    for (int pass = 0; pass < 4; pass++) {
-        bool grew = false;
-        for (size_t i = 0; i < rects.size(); i++) {
-            RECT& r = rects[i];
-            int limL = fill.left, limR = fill.right, limT = fill.top, limB = fill.bottom;
-            for (size_t j = 0; j < rects.size(); j++) {
-                if (j == i) continue;
-                const RECT& o = rects[j];
-                bool ySpan = o.top < r.bottom && r.top < o.bottom;
-                bool xSpan = o.left < r.right && r.left < o.right;
-                if (ySpan && o.right <= r.left && o.right > limL) limL = o.right;
-                if (ySpan && o.left >= r.right && o.left < limR) limR = o.left;
-                if (xSpan && o.bottom <= r.top && o.bottom > limT) limT = o.bottom;
-                if (xSpan && o.top >= r.bottom && o.top < limB) limB = o.top;
-            }
-            if (limL < r.left) { r.left = limL; grew = true; }
-            if (limR > r.right) { r.right = limR; grew = true; }
-            if (limT < r.top) { r.top = limT; grew = true; }
-            if (limB > r.bottom) { r.bottom = limB; grew = true; }
-        }
-        if (!grew) break;
-    }
-
+    // Tiles at each display's true aspect ratio: one uniform scale
+    // for the whole arrangement, and every tile edge computed from
+    // the arrangement's cumulative coordinates. Two displays that
+    // share an edge in reality get the same pixel edge here, so
+    // adjacent tiles touch exactly - no gap, no overlap - and every
+    // tile keeps its display's shape. (An earlier version grew
+    // tiles independently to fill the pane; that filled the space
+    // but stretched a 16:9 display into a near-square, so the shape
+    // stopped identifying the display.)
     int index = 0;
     for (auto& d : g_currentDisplays) {
+        RECT boxRc;
+        boxRc.left   = offX + (int)std::lround((d.x - minX) * scale);
+        boxRc.right  = offX + (int)std::lround((d.x + d.width - minX) * scale);
+        boxRc.top    = offY + (int)std::lround((d.y - minY) * scale);
+        boxRc.bottom = offY + (int)std::lround((d.y + d.height - minY) * scale);
+        if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
+        if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
-        DrawMonitorTile(hdc, rects[index], index, d.friendlyName, d.width, d.height,
+        DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
                         Dpi(2), false, isPrimary, colors.text, colors.textDim);
@@ -1838,6 +1786,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
         if (layoutH < Dpi(80)) layoutH = Dpi(80);
 
+        // The layout pane only needs the height the arrangement
+        // occupies at this width when drawn at its true aspect
+        // ratio. A wide, short row of displays in a tall pane is
+        // mostly dead space above and below the tiles, so cap the
+        // pane at the needed height and give the rest to the
+        // details list.
+        if (!g_currentDisplays.empty()) {
+            LONG bMinX = 0, bMinY = 0, bMaxX = 0, bMaxY = 0;
+            for (auto& d : g_currentDisplays) {
+                if (d.x < bMinX) bMinX = d.x;
+                if (d.y < bMinY) bMinY = d.y;
+                if (d.x + d.width > bMaxX) bMaxX = d.x + d.width;
+                if (d.y + d.height > bMaxY) bMaxY = d.y + d.height;
+            }
+            LONG tW = bMaxX - bMinX, tH = bMaxY - bMinY;
+            if (tW > 0 && tH > 0) {
+                int drawW = rightW - Dpi(40);
+                if (drawW < Dpi(40)) drawW = Dpi(40);
+                int needH = (int)(drawW * (double)tH / tW) + Dpi(40);
+                if (needH < layoutH) {
+                    detailTextH += layoutH - needH;
+                    layoutH = needH;
+                }
+                if (layoutH < Dpi(80)) layoutH = Dpi(80);
+            }
+        }
+
         MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
 
         // Controls row: "Details:" | [name input] | [Save] [Load] [Edit]
@@ -1859,7 +1834,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
 
-        // Details list (header + up to 4 rows without scrolling)
+        // Details list (at least header + 4 rows; grows with any
+        // height the layout pane frees)
         int detailY = ctrlRowY + BTN_H + GAP;
         MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
         if (g_hDetailsList) {
