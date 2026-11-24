@@ -40,6 +40,7 @@
 #define IDC_BTN_MIN           1017
 #define IDC_BTN_MAX           1018
 #define IDC_BTN_CLOSE         1019
+#define IDC_BTN_FAB           1020
 
 // Menu IDs
 #define IDM_EDIT_OVERWRITE    2011
@@ -83,6 +84,7 @@ static HWND g_hBtnAdv;
 static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
+static HWND g_hBtnFab;
 // The glass surfaces of the canvas design, set by WM_SIZE and
 // painted (or shadowed) in WM_PAINT: the header bar across the
 // top, the profile rail, and the details bar.
@@ -153,6 +155,7 @@ static void ReapplyFonts() {
     if (g_hBtnMin) SendMessageW(g_hBtnMin, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnMax) SendMessageW(g_hBtnMax, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnClose) SendMessageW(g_hBtnClose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnFab) SendMessageW(g_hBtnFab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
 
@@ -182,6 +185,7 @@ static const wchar_t* ButtonGlyph(int id) {
     case IDC_BTN_SAVE:    return L"\uE74E";  // Save
     case IDC_BTN_LOAD:    return L"\uE8E5";  // Open file
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
+    case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
     case IDC_BTN_ADV:     return L"\uE713";  // Setting
     case IDC_BTN_MIN:     return L"\uE921";  // ChromeMinimize
     case IDC_BTN_MAX:     return L"\uE922";  // ChromeMaximize
@@ -478,6 +482,7 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     // on the window ground: no box of its own, just the glyph.
     bool chrome = (id == IDC_BTN_ADV || id == IDC_BTN_MIN ||
                    id == IDC_BTN_MAX || id == IDC_BTN_CLOSE);
+    bool fab = (id == IDC_BTN_FAB);
 
     COLORREF fill, txt, edge;
     if (disabled) {
@@ -491,6 +496,13 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
                        : colors.glass;
         txt = (pressed && id == IDC_BTN_CLOSE) ? RGB(255, 255, 255) : colors.text;
         edge = BlendColor(colors.controlBorder, colors.glass, 0.4);
+    } else if (fab) {
+        // The layout FAB: a solid accent disc floating on the
+        // stage, with a white glyph.
+        fill = pressed ? BlendColor(colors.accent, RGB(0, 0, 0), 0.18)
+                       : colors.accent;
+        txt = RGB(255, 255, 255);
+        edge = fill;
     } else if (accent) {
         // The canvas design's Save is a solid accent block with
         // white text.
@@ -504,14 +516,15 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         txt = colors.text;
         edge = colors.controlBorder;
     }
-    float radius = chrome ? (float)Dpi(8) : (float)Dpi(10);
+    float radius = fab ? (float)Dpi(24)
+                       : (chrome ? (float)Dpi(8) : (float)Dpi(10));
     // Paint the whole button rectangle with the surface it sits
     // on first. Only the rounded shape was painted before, so the
     // rectangle's corners kept whatever was underneath showing
     // through - a rectangular ghost around every button. (The
     // buttons also carry rounded window regions now, so the
     // corners outside the shape are not part of the window.)
-    D2DFillRectC(rt, rc, colors.glass);
+    D2DFillRectC(rt, rc, fab ? fill : colors.glass);
     if (!chrome) D2DShadow(rt, rc, radius);
     D2DFillRounded(rt, rc, radius, fill);
     if (!chrome) D2DStrokeRounded(rt, rc, radius, edge, 1.0f);
@@ -538,7 +551,7 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     const wchar_t* glyph = ButtonGlyph(id);
     if (id == IDC_BTN_MAX && g_hMainWnd && IsZoomed(g_hMainWnd))
         glyph = L"\uE923";  // ChromeRestore
-    IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(12),
+    IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(fab ? 18 : 12),
         DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
     IDWriteTextFormat* labelFmt = D2DTextFormat((float)Dpi(13),
         DWRITE_FONT_WEIGHT_NORMAL);
@@ -1877,6 +1890,7 @@ static void SelectPresent() {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, FALSE);
     EnableWindow(g_hBtnEdit, FALSE);
+    EnableWindow(g_hBtnFab, FALSE);
 }
 
 static void SelectProfile(const std::wstring& name) {
@@ -1890,6 +1904,7 @@ static void SelectProfile(const std::wstring& name) {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, loadable);
     EnableWindow(g_hBtnEdit, TRUE);
+    EnableWindow(g_hBtnFab, TRUE);
 }
 
 // --- Header popup (the former menu bar's commands) ---
@@ -2441,7 +2456,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         g_hLayout = CreateWindowExW(0, L"DisplayMenuLayout", L"",
-            WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, hwnd, (HMENU)IDC_LAYOUT, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 100, 100, hwnd, (HMENU)IDC_LAYOUT, g_hInst, NULL);
 
         // The name field is borderless; the main window paints a
         // rounded frame around it (see WM_PAINT).
@@ -2458,6 +2473,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hBtnEdit = CreateIconBtn(hwnd, L"Edit", IDC_BTN_EDIT, 0, 0, 65, 26);
 
         g_hDetailsList = CreateDetailsList(hwnd, IDC_DETAILS_LIST, 0, 0, 100, 100);
+
+        // The layout editor's FAB: created last so it floats
+        // above the layout pane (positioned in WM_SIZE at the
+        // pane's bottom-right corner).
+        g_hBtnFab = CreateIconBtn(hwnd, L"", IDC_BTN_FAB, 0, 0, 48, 48);
 
         // Initialize present state and profile list
         RefreshPresent();
@@ -2657,10 +2677,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         ShowWindow(g_hTab, SW_HIDE);
         ShowWindow(g_hDetailsList, SW_HIDE);
         ShowWindow(g_hLayout, SW_SHOW);
+        int layoutH = pillY - Dpi(12) - contentY;
+        if (layoutH < Dpi(80)) layoutH = Dpi(80);
+        MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
+        // The FAB floats at the layout pane's bottom-right
+        // corner - the layout editor lives on the layout, not
+        // inside a menu.
         {
-            int layoutH = pillY - Dpi(12) - contentY;
-            if (layoutH < Dpi(80)) layoutH = Dpi(80);
-            MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
+            int fabSize = Dpi(48);
+            MoveWindow(g_hBtnFab, rightX + rightW - fabSize - Dpi(14),
+                       contentY + layoutH - fabSize - Dpi(14),
+                       fabSize, fabSize, TRUE);
+            SetRoundedRegion(g_hBtnFab, fabSize, fabSize, Dpi(24));
+            BringWindowToTop(g_hBtnFab);
         }
 
         // === The toolbar pill along the bottom: the name ===
@@ -2897,6 +2926,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
+        // --- Layout FAB: opens the layout editor directly ---
+        case IDC_BTN_FAB: {
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDM_EDIT_LAYOUT, 0), 0);
+            return 0;
+        }
         // --- Edit button (dropdown) ---
         case IDC_BTN_EDIT: {
             if (g_isPresentSelected) return 0;
@@ -2904,7 +2938,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetWindowRect(g_hBtnEdit, &rc);
             POINT pt = { rc.left, rc.bottom };
             HMENU hPopup = CreatePopupMenu();
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_LAYOUT, L"Edit Layout");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_OVERWRITE, L"Overwrite Layout");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_COPY, L"Copy...");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_RENAME, L"Rename...");
@@ -3362,7 +3395,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     HWND hwnd = CreateWindowExW(
         0, L"DisplayMenuClass", L"Display Toggle",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, Dpi(700), Dpi(480),
         NULL, NULL, hInstance, NULL
     );
