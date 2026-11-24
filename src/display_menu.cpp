@@ -680,14 +680,12 @@ static POINT UIToDisplay(const EditorState& state, int ux, int uy) {
 
 // Star badge marking the primary display, drawn as a shape in the
 // box's top-left corner - not as a "(main)" text suffix.
-static void DrawPrimaryBadge(ID2D1RenderTarget* rt, const RECT& box,
-                             COLORREF tileBorder) {
+static void DrawPrimaryBadge(ID2D1RenderTarget* rt, const RECT& box) {
+    const auto& colors = ThemeGetColors();
     int d = Dpi(16);
     RECT badge = { box.left + Dpi(4), box.top + Dpi(4),
                    box.left + Dpi(4) + d, box.top + Dpi(4) + d };
-    // A white disc with the star in the tile's own border colour:
-    // it reads on every tile hue in the palette.
-    D2DFillEllipse(rt, badge, RGB(255, 255, 255));
+    D2DFillEllipse(rt, badge, colors.monitorPrimaryBorder);
     ID2D1PathGeometry* geo = nullptr;
     if (!g_d2dFactory || FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo)
         return;
@@ -707,7 +705,7 @@ static void DrawPrimaryBadge(ID2D1RenderTarget* rt, const RECT& box,
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);
         sink->Close();
         sink->Release();
-        ID2D1SolidColorBrush* br = D2DBrush(rt, tileBorder);
+        ID2D1SolidColorBrush* br = D2DBrush(rt, RGB(255, 255, 255));
         if (br) {
             rt->FillGeometry(geo, br);
             br->Release();
@@ -732,10 +730,7 @@ static void DrawIndexBadge(ID2D1RenderTarget* rt, const RECT& box, int index,
     if (chipW < chipH) chipW = chipH;
     RECT chip = { box.right - Dpi(4) - chipW, box.top + Dpi(4),
                   box.right - Dpi(4), box.top + Dpi(4) + chipH };
-    // A step darker than the tile's border, so the chip stays a
-    // distinct piece of furniture on the deep tile fills.
-    D2DFillRounded(rt, chip, (float)Dpi(6),
-                   BlendColor(chipColor, RGB(0, 0, 0), 0.22));
+    D2DFillRounded(rt, chip, (float)Dpi(6), chipColor);
     D2DDrawText(rt, num, chip, fmt, RGB(255, 255, 255));
     if (fmt) fmt->Release();
 }
@@ -840,7 +835,7 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
     if (nameFmt) nameFmt->Release();
     if (resFmt) resFmt->Release();
 
-    if (isPrimary) DrawPrimaryBadge(rt, box, frameColor);
+    if (isPrimary) DrawPrimaryBadge(rt, box);
     DrawIndexBadge(rt, box, index, frameColor);
 }
 
@@ -910,32 +905,29 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         bool isDragged = (state.dragIndex == (int)i);
         bool isSelected = (state.selectedIndex == (int)i);
         bool isPrimary = (mr.x == 0 && mr.y == 0);
-        int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
-                      ? state.displayIndices[i] : (int)i;
         COLORREF bgColor, borderColor;
-        COLORREF tileText = RGB(255, 255, 255);
-        COLORREF tileDim = RGB(226, 230, 238);
         int borderWidth;
         if (isDragged || isSelected) {
-            // The drag/selection state keeps its amber signal and
-            // dark text; resting tiles take the per-display palette.
             bgColor = colors.monitorDragged;
             borderColor = colors.monitorDraggedBorder;
             borderWidth = Dpi(3);
-            tileText = colors.text;
-            tileDim = colors.textDim;
+        } else if (isPrimary) {
+            bgColor = colors.monitorPrimary;
+            borderColor = colors.monitorPrimaryBorder;
+            borderWidth = Dpi(2);
         } else {
-            TileColor tile = ThemeGetTileColor(dispIdx);
-            bgColor = tile.fill;
-            borderColor = tile.border;
+            bgColor = colors.monitorActive;
+            borderColor = colors.monitorActiveBorder;
             borderWidth = Dpi(2);
         }
 
         RECT boxRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
+                      ? state.displayIndices[i] : (int)i;
         if (rt) DrawMonitorTile(rt, boxRc, dispIdx, tileName, mr.width, mr.height,
                         bgColor, borderColor, borderWidth, false, isPrimary,
-                        tileText, tileDim);
+                        colors.text, colors.textDim);
     }
     if (rt) D2DEnd();
 
@@ -1439,14 +1431,17 @@ static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
         if (tr.right - tr.left < 2) tr.right = tr.left + 2;
         if (tr.bottom - tr.top < 2) tr.bottom = tr.top + 2;
         bool isAvail = i < avail.size() && avail[i];
-        // The same per-display colours as the main tiles.
-        TileColor tile = ThemeGetTileColor((int)i);
-        COLORREF border = !isAvail ? colors.monitorInactiveBorder : tile.border;
+        bool isPrimary = (d.x == 0 && d.y == 0);
+        COLORREF border = !isAvail ? colors.monitorInactiveBorder
+                        : isPrimary ? colors.monitorPrimaryBorder
+                                    : colors.monitorActiveBorder;
         if (isAvail) {
             // Filled and outlined, like the main tiles: adjacent
             // same-colour miniatures would otherwise merge into
             // one blob and the arrangement would stop reading.
-            D2DFillRounded(rt, tr, (float)Dpi(3), tile.fill);
+            D2DFillRounded(rt, tr, (float)Dpi(3),
+                           isPrimary ? colors.monitorPrimary
+                                     : colors.monitorActive);
             D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
         } else {
             D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
@@ -1791,14 +1786,11 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
-        // Each display's own colour, by its number: the deep tile
-        // palette with white text (see ThemeGetTileColor).
-        TileColor tile = ThemeGetTileColor(index);
         D2DShadow(rt, boxRc, (float)Dpi(13));
         DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
-                        tile.fill, tile.border,
-                        0, false, isPrimary,
-                        RGB(255, 255, 255), RGB(226, 230, 238));
+                        isPrimary ? colors.monitorPrimary : colors.monitorActive,
+                        isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
+                        0, false, isPrimary, colors.text, colors.textDim);
         index++;
     }
     D2DEnd();
