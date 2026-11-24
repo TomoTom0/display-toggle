@@ -911,9 +911,8 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // Canvas design: the tile is a physical screen - a thin
         // dark bezel around a gradient display surface in this
         // display's own colour pair. The name and resolution sit
-        // at the screen's top-left in white, the number chip at
-        // its bottom-left, and the primary's gold star rides the
-        // top-right corner. Tiles still share edges exactly (the
+        // at the screen's top-left in white, and the primary's
+        // gold star rides the top-right corner. Tiles still share edges exactly (the
         // layout computes them from cumulative coordinates); the
         // bezel is what keeps neighbours distinct where they meet.
         const auto& tcols = ThemeGetColors();
@@ -957,10 +956,10 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         if (innerH >= Dpi(76)) {
-            // Only when the screen is tall enough for name +
-            // resolution + the corner chip without the lines
-            // colliding (the smallest tile at the default window
-            // size otherwise overprints its own chip).
+            // Only when the screen is tall enough for the name
+            // and resolution lines to sit clear of the chin (the
+            // smallest tile at the default window size otherwise
+            // crowds its own second line).
             std::wstring res = std::to_wstring(width) + L"x" +
                                std::to_wstring(height);
             RECT resRc = inner;
@@ -974,23 +973,6 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         }
         if (nameFmt) nameFmt->Release();
         if (resFmt) resFmt->Release();
-
-        // Number chip, bottom-left of the screen. The number is
-        // the display's index, matching the details list's #.
-        std::wstring num = std::to_wstring(index);
-        IDWriteTextFormat* chipFmt = D2DTextFormat((float)Dpi(11),
-            DWRITE_FONT_WEIGHT_BOLD);
-        float tw = D2DMeasureText(chipFmt, num);
-        int chipH = Dpi(17);
-        int chipW = (int)(tw + 0.5f) + Dpi(10);
-        if (chipW < chipH) chipW = chipH;
-        RECT chip = { inner.left + Dpi(10),
-                      inner.bottom - Dpi(9) - chipH,
-                      inner.left + Dpi(10) + chipW,
-                      inner.bottom - Dpi(9) };
-        D2DFillRounded(rt, chip, (float)Dpi(6), RGB(255, 255, 255), 0.30f);
-        D2DDrawText(rt, num, chip, chipFmt, RGB(255, 255, 255));
-        if (chipFmt) chipFmt->Release();
 
         if (isPrimary) {
             // The gold star straddles the monitor's top-right
@@ -1731,18 +1713,20 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
 
     int availCount = 0;
     for (char a : card.available) if (a) availCount++;
-    COLORREF dot = (availCount == (int)card.displays.size() && !card.displays.empty())
-                   ? RGB(46, 160, 67) : RGB(219, 154, 26);
-    int dsz = Dpi(7);
-    RECT dotRc = { rowRc.right - Dpi(10) - dsz, rowMidY - dsz / 2,
-                   rowRc.right - Dpi(10), rowMidY - dsz / 2 + dsz };
-    D2DFillEllipse(rt, dotRc, dot);
+    bool allAvailable = availCount == (int)card.displays.size() &&
+                        !card.displays.empty();
 
     IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(13),
         selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
     RECT nameRc = { glyphRc.right + Dpi(8), rowRc.top,
-                    dotRc.left - Dpi(5), rowRc.bottom };
-    D2DDrawText(rt, card.name, nameRc, nameFmt, colors.text,
+                    rowRc.right - Dpi(10), rowRc.bottom };
+    // Availability is read off the name itself: a profile whose
+    // displays are not all connected is dimmed, not flagged by
+    // a lone dot at the row's end that explains nothing. The
+    // glyph already shows which of its displays are missing,
+    // and the Load button's state carries the rest.
+    D2DDrawText(rt, card.name, nameRc, nameFmt,
+                allAvailable ? colors.text : colors.textDim,
                 DWRITE_TEXT_ALIGNMENT_LEADING);
     if (nameFmt) nameFmt->Release();
     D2DEnd();
