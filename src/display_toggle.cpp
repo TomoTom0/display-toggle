@@ -9,6 +9,8 @@
 #include <map>
 #include <set>
 #include <cstdint>
+#include <cstdlib>
+#include <cwctype>
 #include <shellapi.h>
 #include "display_toggle_core.h"
 #include "coord_util.h"
@@ -831,6 +833,107 @@ int GenerateLaunchers() {
     return (count > 0) ? 0 : 1;
 }
 
+// Resolve a user-supplied target spec to exactly one active path.
+// Accepted forms:
+//   "#<n>"           - the index shown by `list` (position in the
+//                      QueryDisplayConfig path array)
+//   "\\.\DISPLAY<n>" - the GDI device name shown by `list`
+//                      (a bare "DISPLAY<n>" is also accepted)
+//   anything else    - substring of the friendly name; must match
+//                      exactly one active target
+// Returns the path index, -1 when nothing matches, or -2 when the spec
+// matches several targets (the candidates are printed in that case).
+static int ResolveActiveTarget(const std::vector<DISPLAYCONFIG_PATH_INFO>& allPaths,
+                               const std::wstring& spec) {
+    struct Candidate {
+        int pathIndex;
+        std::wstring name;
+        std::wstring gdi;
+        TargetKey key;
+    };
+    std::vector<Candidate> active;
+    for (UINT32 i = 0; i < (UINT32)allPaths.size(); i++) {
+        if (!(allPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        Candidate c;
+        c.pathIndex = (int)i;
+        c.key.adapter = ((int64_t)allPaths[i].targetInfo.adapterId.HighPart << 32)
+                        | (uint32_t)allPaths[i].targetInfo.adapterId.LowPart;
+        c.key.id = allPaths[i].targetInfo.id;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
+        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        targetName.header.size = sizeof(targetName);
+        targetName.header.adapterId = allPaths[i].targetInfo.adapterId;
+        targetName.header.id = allPaths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS)
+            c.name = targetName.monitorFriendlyDeviceName;
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
+        sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sourceName.header.size = sizeof(sourceName);
+        sourceName.header.adapterId = allPaths[i].sourceInfo.adapterId;
+        sourceName.header.id = allPaths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sourceName.header) == ERROR_SUCCESS)
+            c.gdi = sourceName.viewGdiDeviceName;
+        active.push_back(c);
+    }
+
+    auto iequals = [](const std::wstring& a, const std::wstring& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t k = 0; k < a.size(); k++)
+            if (towlower(a[k]) != towlower(b[k])) return false;
+        return true;
+    };
+    auto printCandidates = [](const std::vector<const Candidate*>& cands) {
+        std::wcout << L"Target matches " << cands.size()
+                   << L" active displays:" << std::endl;
+        for (auto* c : cands)
+            std::wcout << L"  [" << c->pathIndex << L"] " << c->name
+                       << L"  (GDI: " << c->gdi << L")" << std::endl;
+        std::wcout << L"Specify one by #<index> or GDI name." << std::endl;
+    };
+
+    // "#<n>" form: the index printed by `list`.
+    if (spec.size() > 1 && spec[0] == L'#') {
+        wchar_t* end = nullptr;
+        long n = wcstol(spec.c_str() + 1, &end, 10);
+        if (end && *end == L'\0' && n >= 0) {
+            for (auto& c : active)
+                if (c.pathIndex == (int)n) return c.pathIndex;
+            return -1;
+        }
+    }
+
+    // GDI device name form.
+    std::wstring gdiSpec = spec;
+    if (gdiSpec.find(L'\\') == std::wstring::npos && gdiSpec.size() > 7 &&
+        iequals(gdiSpec.substr(0, 7), L"DISPLAY"))
+        gdiSpec = L"\\\\.\\" + gdiSpec;
+    if (gdiSpec.find(L'\\') != std::wstring::npos) {
+        std::map<TargetKey, const Candidate*> byTarget;
+        for (auto& c : active)
+            if (!c.gdi.empty() && iequals(c.gdi, gdiSpec))
+                byTarget.emplace(c.key, &c);
+        if (byTarget.empty()) return -1;
+        if (byTarget.size() == 1) return byTarget.begin()->second->pathIndex;
+        std::vector<const Candidate*> cands;
+        for (auto& [key, c] : byTarget) cands.push_back(c);
+        printCandidates(cands);
+        return -2;
+    }
+
+    // Friendly-name substring form, deduplicated by target (QDC_ALL_PATHS
+    // can return several paths for one target).
+    std::map<TargetKey, const Candidate*> byTarget;
+    for (auto& c : active)
+        if (c.name.find(spec) != std::wstring::npos)
+            byTarget.emplace(c.key, &c);
+    if (byTarget.empty()) return -1;
+    if (byTarget.size() == 1) return byTarget.begin()->second->pathIndex;
+    std::vector<const Candidate*> cands;
+    for (auto& [key, c] : byTarget) cands.push_back(c);
+    printCandidates(cands);
+    return -2;
+}
+
 int SetPrimaryDisplay(const std::wstring& targetPart) {
     if (targetPart.empty()) {
         std::wcout << L"Target display name must not be empty." << std::endl;
@@ -843,36 +946,12 @@ int SetPrimaryDisplay(const std::wstring& targetPart) {
         return 1;
     }
 
-    // Match active targets by friendly name, deduplicated by target
-    // (QDC_ALL_PATHS can return several paths for one target).
-    std::set<TargetKey> matchedTargets;
-    int targetPathIndex = -1;
-    for (UINT32 i = 0; i < (UINT32)allPaths.size(); i++) {
-        if (!(allPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
-        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        targetName.header.size = sizeof(targetName);
-        targetName.header.adapterId = allPaths[i].targetInfo.adapterId;
-        targetName.header.id = allPaths[i].targetInfo.id;
-        if (DisplayConfigGetDeviceInfo(&targetName.header) != ERROR_SUCCESS) continue;
-        std::wstring friendlyName = targetName.monitorFriendlyDeviceName;
-        if (friendlyName.find(targetPart) == std::wstring::npos) continue;
-        TargetKey key;
-        key.adapter = ((int64_t)allPaths[i].targetInfo.adapterId.HighPart << 32)
-                      | (uint32_t)allPaths[i].targetInfo.adapterId.LowPart;
-        key.id = allPaths[i].targetInfo.id;
-        if (matchedTargets.insert(key).second && targetPathIndex == -1)
-            targetPathIndex = (int)i;
-    }
+    int targetPathIndex = ResolveActiveTarget(allPaths, targetPart);
     if (targetPathIndex == -1) {
         std::wcout << L"Target display not found or not active." << std::endl;
         return 1;
     }
-    if (matchedTargets.size() > 1) {
-        std::wcout << L"Target matches " << matchedTargets.size()
-                   << L" active displays; use a more specific name." << std::endl;
-        return 1;
-    }
+    if (targetPathIndex == -2) return 1;
 
     // The primary display is the one whose source position is (0,0).
     // Shift every active source mode by the target's position.
@@ -949,38 +1028,12 @@ int DisableDisplay(const std::wstring& targetPart) {
         activeTargets.insert(key);
     }
     int activeCount = (int)activeTargets.size();
-    std::set<TargetKey> matchedTargets;
-    for (UINT32 i = 0; i < allPathCount; i++) {
-        DISPLAYCONFIG_TARGET_DEVICE_NAME targetName = {};
-        targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        targetName.header.size = sizeof(targetName);
-        targetName.header.adapterId = allPaths[i].targetInfo.adapterId;
-        targetName.header.id = allPaths[i].targetInfo.id;
-
-        if (DisplayConfigGetDeviceInfo(&targetName.header) == ERROR_SUCCESS) {
-            std::wstring friendlyName = targetName.monitorFriendlyDeviceName;
-            if (friendlyName.find(targetPart) != std::wstring::npos) {
-                if (allPaths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) {
-                    TargetKey key;
-                    key.adapter = ((int64_t)allPaths[i].targetInfo.adapterId.HighPart << 32)
-                                  | (uint32_t)allPaths[i].targetInfo.adapterId.LowPart;
-                    key.id = allPaths[i].targetInfo.id;
-                    if (matchedTargets.insert(key).second && targetIndex == -1)
-                        targetIndex = i;
-                }
-            }
-        }
-    }
-
+    targetIndex = ResolveActiveTarget(allPaths, targetPart);
     if (targetIndex == -1) {
         std::wcout << L"Target display not found or already inactive." << std::endl;
         return 1;
     }
-    if (matchedTargets.size() > 1) {
-        std::wcout << L"Target matches " << matchedTargets.size()
-                   << L" active displays; use a more specific name." << std::endl;
-        return 1;
-    }
+    if (targetIndex == -2) return 1;
     if (activeCount <= 1) {
         std::wcout << L"Refusing to disable the only active display." << std::endl;
         return 1;
@@ -1268,7 +1321,8 @@ void PrintUsage() {
     std::wcout << L"  primary <target>     - Make display the primary (main) display" << std::endl;
     std::wcout << L"  generate             - Generate launcher exe for each profile in bin/" << std::endl;
     std::wcout << std::endl;
-    std::wcout << L"Target: Partial match of Friendly Name (e.g., \"LG\", \"VG270\")" << std::endl;
+    std::wcout << L"Target: Friendly Name (partial match, e.g. \"VG270\"), #<index>, or" << std::endl;
+    std::wcout << L"        GDI name (\\\\.\\DISPLAY<n>) - index and GDI name are shown by 'list'." << std::endl;
 }
 
 int main() {
