@@ -2604,45 +2604,44 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetRoundedRegion(g_hBtnAdv, Dpi(32), Dpi(28), Dpi(8));
         InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === Profile column: the name field and the buttons at ===
-        // the top, the list below them. The actions sit where the
-        // selecting happens, not pushed down to the column's foot.
-        int btnGap = Dpi(6);
-        int nameY = contentY;
-        int btnRowY = nameY + BTN_H + btnGap;
-        int listY = btnRowY + BTN_H + Dpi(10);
-        int listH = contentBottom - listY;
+        // === Profile column: the list fills it. ===
+        int listH = contentBottom - contentY;
         if (listH < Dpi(60)) listH = Dpi(60);
-        MoveWindow(g_hProfileList, PAD, listY, RAIL_W, listH, TRUE);
+        MoveWindow(g_hProfileList, PAD, contentY, RAIL_W, listH, TRUE);
         SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(14));
         g_railRect = { PAD, contentY, PAD + RAIL_W, contentBottom };
         g_panelRect = {};
 
-        MoveWindow(g_hEditProfileName, PAD, nameY, RAIL_W, BTN_H, TRUE);
-        SetRoundedRegion(g_hEditProfileName, RAIL_W, BTN_H, Dpi(10));
-        int btnW = (RAIL_W - 2 * btnGap) / 3;
-        int btnWLast = RAIL_W - 2 * btnGap - 2 * btnW;
-        MoveWindow(g_hBtnSave, PAD, btnRowY, btnW, BTN_H, TRUE);
-        MoveWindow(g_hBtnLoad, PAD + btnW + btnGap, btnRowY, btnW, BTN_H, TRUE);
-        MoveWindow(g_hBtnEdit, PAD + 2 * btnW + 2 * btnGap, btnRowY, btnWLast, BTN_H, TRUE);
-        SetRoundedRegion(g_hBtnSave, btnW, BTN_H, Dpi(10));
-        SetRoundedRegion(g_hBtnLoad, btnW, BTN_H, Dpi(10));
-        SetRoundedRegion(g_hBtnEdit, btnWLast, BTN_H, Dpi(10));
-
-        // === Stage: the arrangement fills the right column. ===
-        // There is no details table: everything it listed is
-        // already on the screens themselves (number, name,
-        // resolution) or in the arrangement's geometry (position),
-        // so the table only repeated the stage in text.
+        // === Stage: the arrangement, and under it the action ===
+        // row - the name field and the buttons, right-aligned so
+        // the buttons end at the bottom-right, where action
+        // buttons belong. A plain row on the stage, no bar.
         g_detailRect = {};
         ShowWindow(g_hTab, SW_HIDE);
         ShowWindow(g_hDetailsList, SW_HIDE);
         ShowWindow(g_hLayout, SW_SHOW);
+        int btnRowY = contentBottom - BTN_H;
         {
-            int layoutH = contentBottom - contentY;
+            int layoutH = btnRowY - Dpi(10) - contentY;
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
             MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
         }
+        int btnGap = Dpi(6);
+        int btnW1 = Dpi(72);
+        int btnW2 = Dpi(80);
+        int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
+        int nameW = Dpi(220);
+        int groupX = rightX + rightW - (nameW + GAP + buttonsW);
+        if (groupX < rightX) groupX = rightX;
+        int buttonsX = groupX + nameW + GAP;
+        MoveWindow(g_hEditProfileName, groupX, btnRowY, nameW, BTN_H, TRUE);
+        SetRoundedRegion(g_hEditProfileName, nameW, BTN_H, Dpi(10));
+        MoveWindow(g_hBtnSave, buttonsX, btnRowY, btnW1, BTN_H, TRUE);
+        MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, btnRowY, btnW1, BTN_H, TRUE);
+        MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, btnRowY, btnW2, BTN_H, TRUE);
+        SetRoundedRegion(g_hBtnSave, btnW1, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnLoad, btnW1, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnEdit, btnW2, BTN_H, Dpi(10));
 
         UpdateCardHeights();
 
