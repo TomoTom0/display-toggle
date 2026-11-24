@@ -25,6 +25,7 @@
 #define IDC_LAYOUT            1003
 #define IDC_LBL_DETAILS       1005
 #define IDC_DETAILS_LIST      1006
+#define IDC_TAB_MAIN          1007
 #define IDC_EDIT_PROFILE_NAME 1010
 #define IDC_BTN_SAVE          1011
 #define IDC_BTN_LOAD          1012
@@ -63,6 +64,7 @@ static HWND g_hMainWnd;
 static HWND g_hStatus;
 static HWND g_hProfileList;
 static HWND g_hLayout;
+static HWND g_hTab;
 static HWND g_hDetailsList;
 static HMENU g_hMenuBar;
 static HWND g_hEditProfileName;
@@ -1644,6 +1646,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hProfileList = CreateListBox(hwnd, IDC_LIST_PROFILES, 0, 0, 100, 100);
         g_hBtnRefresh = CreateBtn(hwnd, L"Refresh", IDC_BTN_REFRESH, 0, 0, 80, 26);
 
+        // Tab switch for small windows (layout / details take turns
+        // in the same area); created before the two panes so they
+        // stay above it, and shown only in tabbed mode by WM_SIZE.
+        g_hTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+            WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 100, 100, hwnd,
+            (HMENU)(intptr_t)IDC_TAB_MAIN, g_hInst, NULL);
+        SetFont(g_hTab);
+        {
+            TCITEMW ti = {};
+            ti.mask = TCIF_TEXT;
+            ti.pszText = (LPWSTR)L"Layout";
+            SendMessageW(g_hTab, TCM_INSERTITEMW, 0, (LPARAM)&ti);
+            ti.pszText = (LPWSTR)L"Details";
+            SendMessageW(g_hTab, TCM_INSERTITEMW, 1, (LPARAM)&ti);
+        }
+
         g_hLblLayout = CreateBoldLabel(hwnd, L"Monitor Layout:", 0, 0, 100, 20);
         g_hLayout = CreateWindowExW(0, L"DisplayMenuLayout", L"",
             WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, hwnd, (HMENU)IDC_LAYOUT, g_hInst, NULL);
@@ -1768,21 +1786,52 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
 
         int layoutY = PAD + LABEL_H + GAP;
-        // The layout is the main content and takes the height. The
-        // details list is a compact table - header + 2 rows, the
-        // rest scrolls - and stays small even though that means not
-        // every row is visible at once: its rows duplicate what the
-        // tiles already show, so table height is the last thing
-        // space should be spent on, especially in a small window.
         int detailTextH = Dpi(84);
         int controlsH = LABEL_H + GAP + BTN_H + GAP;
-        int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
-        if (layoutH < Dpi(80)) layoutH = Dpi(80);
-
-        MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
+        // Small window: the layout and the details table take turns
+        // in the same area behind a tab switch, each with the full
+        // area, instead of stacking and squeezing both. Larger
+        // windows stack them (layout takes the height, the table
+        // stays compact at the bottom).
+        bool tabbed = H < Dpi(560);
+        // In tabbed mode the tab's own header replaces the section
+        // label, so the area starts at the top padding.
+        int areaY = tabbed ? PAD : layoutY;
+        int stackH = contentBottom - areaY - controlsH - PAD * 2;
+        int ctrlRowY;
+        if (tabbed) {
+            ShowWindow(g_hLblLayout, SW_HIDE);
+            int tabH = stackH;
+            if (tabH < Dpi(120)) tabH = Dpi(120);
+            MoveWindow(g_hTab, rightX, areaY, rightW, tabH, TRUE);
+            ShowWindow(g_hTab, SW_SHOW);
+            RECT trc = { 0, 0, rightW, tabH };
+            SendMessageW(g_hTab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
+            int dx = rightX + trc.left, dy = areaY + trc.top;
+            int dw = trc.right - trc.left, dh = trc.bottom - trc.top;
+            int sel = (int)SendMessageW(g_hTab, TCM_GETCURSEL, 0, 0);
+            if (sel == 1) {
+                MoveWindow(g_hDetailsList, dx, dy, dw, dh, TRUE);
+                ShowWindow(g_hDetailsList, SW_SHOW);
+                ShowWindow(g_hLayout, SW_HIDE);
+            } else {
+                MoveWindow(g_hLayout, dx, dy, dw, dh, TRUE);
+                ShowWindow(g_hLayout, SW_SHOW);
+                ShowWindow(g_hDetailsList, SW_HIDE);
+            }
+            ctrlRowY = areaY + tabH + PAD;
+        } else {
+            ShowWindow(g_hLblLayout, SW_SHOW);
+            ShowWindow(g_hTab, SW_HIDE);
+            ShowWindow(g_hLayout, SW_SHOW);
+            ShowWindow(g_hDetailsList, SW_SHOW);
+            int layoutH = stackH - detailTextH;
+            if (layoutH < Dpi(80)) layoutH = Dpi(80);
+            MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
+            ctrlRowY = layoutY + layoutH + PAD;
+        }
 
         // Controls row: "Details:" | [name input] | [Save] [Load] [Edit]
-        int ctrlRowY = layoutY + layoutH + PAD;
         int lblW = Dpi(55);
         MoveWindow(g_hLblDetails, rightX, ctrlRowY + Dpi(4), lblW, LABEL_H, TRUE);
 
@@ -1800,11 +1849,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
 
-        // Details list (compact: header + 2 rows, rest scrolls)
-        int detailY = ctrlRowY + BTN_H + GAP;
-        MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
+        // Details list, stacked mode only (in tabbed mode it lives
+        // inside the tab and was positioned above)
+        if (!tabbed) {
+            int detailY = ctrlRowY + BTN_H + GAP;
+            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
+        }
         if (g_hDetailsList) {
-            int nameW = rightW - Dpi(30) - Dpi(85) - Dpi(85) - Dpi(6);
+            RECT lrc;
+            GetClientRect(g_hDetailsList, &lrc);
+            int nameW = (lrc.right - lrc.left) - Dpi(30) - Dpi(85) - Dpi(85) - Dpi(6);
             if (nameW < Dpi(80)) nameW = Dpi(80);
             ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
         }
@@ -1815,6 +1869,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_NOTIFY: {
         NMHDR* hdr = (NMHDR*)lParam;
+        if (hdr->idFrom == IDC_TAB_MAIN && hdr->code == TCN_SELCHANGE) {
+            // Tab switched: re-run the child layout so the newly
+            // selected pane takes the tab's display area.
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
+            return 0;
+        }
         if (hdr->idFrom == IDC_DETAILS_LIST && hdr->code == NM_CUSTOMDRAW) {
             NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)lParam;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
