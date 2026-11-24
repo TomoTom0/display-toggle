@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <map>
 #include <cstdint>
+#include <cmath>
 #include "display_toggle_core.h"
 #include "history.h"
 #include "coord_util.h"
@@ -306,6 +307,102 @@ static POINT UIToDisplay(const EditorState& state, int ux, int uy) {
     return CoordUIToDisplay(state.scale, state.offsetX, state.offsetY, state.minX, state.minY, ux, uy);
 }
 
+// Star badge marking the primary display, drawn as a shape in the
+// box's top-left corner - not as a "(main)" text suffix.
+static void DrawPrimaryBadge(HDC hdc, const RECT& box) {
+    const auto& colors = ThemeGetColors();
+    int d = Dpi(16);
+    int bx = box.left + Dpi(4), by = box.top + Dpi(4);
+    HBRUSH hBadge = CreateSolidBrush(colors.monitorPrimaryBorder);
+    HPEN hBadgePen = CreatePen(PS_SOLID, 1, colors.monitorPrimaryBorder);
+    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hBadge);
+    HPEN hOldP = (HPEN)SelectObject(hdc, hBadgePen);
+    Ellipse(hdc, bx, by, bx + d, by + d);
+    double cx = bx + d / 2.0, cy = by + d / 2.0;
+    double rO = d * 0.36, rI = d * 0.16;
+    POINT pts[10];
+    for (int k = 0; k < 10; k++) {
+        double ang = -1.5707963267948966 + k * 0.6283185307179586;
+        double r = (k % 2 == 0) ? rO : rI;
+        pts[k].x = (LONG)(cx + r * std::cos(ang));
+        pts[k].y = (LONG)(cy + r * std::sin(ang));
+    }
+    HBRUSH hStar = CreateSolidBrush(RGB(255, 255, 255));
+    SelectObject(hdc, hStar);
+    SelectObject(hdc, GetStockObject(NULL_PEN));
+    Polygon(hdc, pts, 10);
+    SelectObject(hdc, hOldP);
+    SelectObject(hdc, hOldB);
+    DeleteObject(hStar);
+    DeleteObject(hBadgePen);
+    DeleteObject(hBadge);
+}
+
+// One monitor tile: a bezel in the frame colour around a screen
+// area, with the name and resolution typeset inside the screen -
+// "#<index> <name>" on the main line, the resolution beneath it in a
+// smaller, dimmer face. The text occupies fixed lines inside fixed
+// geometry, so a longer or shorter name changes nothing outside its
+// own line (it ellipsizes in place). The primary display takes the
+// primary palette and a star badge - a shape, not a text suffix.
+static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
+                            const std::wstring& name, LONG width, LONG height,
+                            COLORREF screenColor, COLORREF frameColor,
+                            int frameWidth, bool dashed, bool isPrimary,
+                            COLORREF textColor, COLORREF dimColor) {
+    int radius = Dpi(4);
+    HBRUSH hFrame = CreateSolidBrush(frameColor);
+    HPEN hFramePen = CreatePen(dashed ? PS_DASH : PS_SOLID, 1, frameColor);
+    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFrame);
+    HPEN hOldP = (HPEN)SelectObject(hdc, hFramePen);
+    RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
+
+    RECT scr = box;
+    int bezel = frameWidth + Dpi(1);
+    InflateRect(&scr, -bezel, -bezel);
+    HBRUSH hScreen = CreateSolidBrush(screenColor);
+    SelectObject(hdc, hScreen);
+    SelectObject(hdc, GetStockObject(NULL_PEN));
+    RoundRect(hdc, scr.left, scr.top, scr.right, scr.bottom, radius, radius);
+    SelectObject(hdc, hOldP);
+    SelectObject(hdc, hOldB);
+    DeleteObject(hScreen);
+    DeleteObject(hFramePen);
+    DeleteObject(hFrame);
+
+    SetBkMode(hdc, TRANSPARENT);
+    std::wstring label = L"#" + std::to_wstring(index) + L" " + name;
+    int innerH = scr.bottom - scr.top;
+    HFONT hOldF = (HFONT)SelectObject(hdc, g_hFont);
+    SetTextColor(hdc, textColor);
+    if (innerH >= Dpi(40)) {
+        RECT nameRc = scr;
+        nameRc.top += innerH / 6;
+        nameRc.bottom = nameRc.top + (innerH / 3 > Dpi(16) ? innerH / 3 : Dpi(16));
+        DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        HFONT hSmall = CreateFontW(-Dpi(10), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                   CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                   DEFAULT_PITCH, L"Segoe UI");
+        SelectObject(hdc, hSmall);
+        SetTextColor(hdc, dimColor);
+        std::wstring res = std::to_wstring(width) + L"x" + std::to_wstring(height);
+        RECT resRc = scr;
+        resRc.top = nameRc.bottom;
+        resRc.bottom = resRc.top + (innerH / 4 > Dpi(12) ? innerH / 4 : Dpi(12));
+        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, g_hFont);
+        DeleteObject(hSmall);
+    } else {
+        // Too short for two lines: the name line alone, centred.
+        DrawTextW(hdc, label.c_str(), -1, &scr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    SelectObject(hdc, hOldF);
+
+    if (isPrimary) DrawPrimaryBadge(hdc, box);
+}
+
 static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -338,8 +435,6 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     state.offsetX = pad + (int)((drawW - state.totalW * state.scale) / 2);
     state.offsetY = pad + (int)((drawH - state.totalH * state.scale) / 2);
 
-    int cornerRadius = Dpi(4);
-
     // Draw inactive monitors first (behind active)
     for (size_t i = 0; i < state.monitorRects.size(); i++) {
         auto& mr = state.monitorRects[i];
@@ -349,33 +444,11 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         int mw = (int)(mr.width * state.scale);
         int mh = (int)(mr.height * state.scale);
 
-        HBRUSH hMonitorBg = CreateSolidBrush(colors.monitorInactive);
-        HPEN hMonitorBorder = CreatePen(PS_DASH, 1, colors.monitorInactiveBorder);
-
-        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
-        HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
-        RoundRect(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh, cornerRadius, cornerRadius);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.textDim);
-        SelectObject(hdc, g_hFont);
-
-        std::wstring name = L"#" + std::to_wstring(i) + L" " +
-            ((i < state.names.size()) ? state.names[i] : L"Unknown");
-        RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
-        RECT nameRc = textRc;
-        nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        std::wstring res = std::to_wstring(mr.width) + L"x" + std::to_wstring(mr.height);
-        RECT resRc = textRc;
-        resRc.top = resRc.top + (mh / 2);
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        SelectObject(hdc, hOldP);
-        SelectObject(hdc, hOldB);
-        DeleteObject(hMonitorBorder);
-        DeleteObject(hMonitorBg);
+        RECT boxRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
+        std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        DrawMonitorTile(hdc, boxRc, (int)i, tileName, mr.width, mr.height,
+                        colors.monitorInactive, colors.monitorInactiveBorder,
+                        1, true, false, colors.textDim, colors.textDim);
     }
 
     // Draw active monitors on top
@@ -406,34 +479,11 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
             borderWidth = Dpi(2);
         }
 
-        HBRUSH hMonitorBg = CreateSolidBrush(bgColor);
-        HPEN hMonitorBorder = CreatePen(PS_SOLID, borderWidth, borderColor);
-
-        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
-        HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
-        RoundRect(hdc, tl.x, tl.y, tl.x + mw, tl.y + mh, cornerRadius, cornerRadius);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.text);
-        SelectObject(hdc, g_hFont);
-
-        std::wstring name = L"#" + std::to_wstring(i) + L" " +
-            ((i < state.names.size()) ? state.names[i] : L"Unknown");
-        if (isPrimary) name += L" (main)";
-        RECT textRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
-        RECT nameRc = textRc;
-        nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, name.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        std::wstring res = std::to_wstring(mr.width) + L"x" + std::to_wstring(mr.height);
-        RECT resRc = textRc;
-        resRc.top = resRc.top + (mh / 2);
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        SelectObject(hdc, hOldP);
-        SelectObject(hdc, hOldB);
-        DeleteObject(hMonitorBorder);
-        DeleteObject(hMonitorBg);
+        RECT boxRc = { tl.x, tl.y, tl.x + mw, tl.y + mh };
+        std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
+        DrawMonitorTile(hdc, boxRc, (int)i, tileName, mr.width, mr.height,
+                        bgColor, borderColor, borderWidth, false, isPrimary,
+                        colors.text, colors.textDim);
     }
 
     // Draw hint text
@@ -441,6 +491,15 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     SetTextColor(hdc, colors.textDim);
     SelectObject(hdc, g_hFont);
     std::wstring hint = L"Double-click a display to toggle on/off";
+    if (state.selectedIndex >= 0 &&
+        state.selectedIndex < (int)state.monitorRects.size()) {
+        size_t si = (size_t)state.selectedIndex;
+        auto& smr = state.monitorRects[si];
+        std::wstring selName = (si < state.names.size()) ? state.names[si] : L"Unknown";
+        hint = L"#" + std::to_wstring(si) + L" " + selName + L"  " +
+               std::to_wstring(smr.width) + L"x" + std::to_wstring(smr.height) +
+               L"  -  " + hint;
+    }
     RECT hintRc = { pad, rc.bottom - Dpi(55), rc.right - pad, rc.bottom - Dpi(40) };
     DrawTextW(hdc, hint.c_str(), -1, &hintRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
@@ -1059,11 +1118,6 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     int offX = pad + (int)((drawW - totalW * scale) / 2);
     int offY = pad + (int)((drawH - totalH * scale) / 2);
 
-    HBRUSH hMonitorBg = CreateSolidBrush(colors.monitorActive);
-    HPEN hMonitorBorder = CreatePen(PS_SOLID, Dpi(2), colors.monitorActiveBorder);
-
-    int cornerRadius = Dpi(4);
-
     int index = 0;
     for (auto& d : g_currentDisplays) {
         int mw = (int)(d.width * scale);
@@ -1078,35 +1132,14 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         int mx = cx - mw / 2;
         int my = cy - mh / 2;
 
-        HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hMonitorBg);
-        HPEN hOldP = (HPEN)SelectObject(hdc, hMonitorBorder);
-        RoundRect(hdc, mx, my, mx + mw, my + mh, cornerRadius, cornerRadius);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.text);
-        SelectObject(hdc, g_hFont);
-
-        // The index matches the order of the Details list below and
-        // stays readable even when the name is ellipsized, so displays
-        // sharing a name can still be told apart.
-        std::wstring label = L"#" + std::to_wstring(index) + L" " + d.friendlyName;
-        RECT textRc = { mx, my, mx + mw, my + mh };
-        RECT nameRc = textRc;
-        nameRc.bottom = nameRc.top + (mh / 2);
-        DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        bool isPrimary = (d.x == 0 && d.y == 0);
+        RECT boxRc = { mx, my, mx + mw, my + mh };
+        DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
+                        isPrimary ? colors.monitorPrimary : colors.monitorActive,
+                        isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
+                        Dpi(2), false, isPrimary, colors.text, colors.textDim);
         index++;
-
-        std::wstring res = std::to_wstring(d.width) + L"x" + std::to_wstring(d.height);
-        RECT resRc = textRc;
-        resRc.top = resRc.top + (mh / 2);
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        SelectObject(hdc, hOldP);
-        SelectObject(hdc, hOldB);
     }
-
-    DeleteObject(hMonitorBorder);
-    DeleteObject(hMonitorBg);
 }
 
 static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
