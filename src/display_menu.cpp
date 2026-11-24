@@ -752,9 +752,12 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
     RECT scr = box;
     if (frameWidth == 0) {
         // Flat: a single rounded surface in the screen colour, no
-        // bezel ring. frameColor is then only the index chip's
-        // colour (the badges are painted at the end).
+        // bezel ring - but outlined in the frame colour. Two
+        // same-colour tiles share an edge exactly (the layout draws
+        // shared edges at the same pixel), so without the outline
+        // the boundary between them vanishes into one surface.
         D2DFillRounded(rt, box, radius, screenColor);
+        D2DStrokeRounded(rt, box, radius, frameColor, 1.0f);
         InflateRect(&scr, -Dpi(2), -Dpi(2));
     } else {
         // The editor's bezel tile: frame-colour body, screen inset.
@@ -1433,9 +1436,13 @@ static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
                         : isPrimary ? colors.monitorPrimaryBorder
                                     : colors.monitorActiveBorder;
         if (isAvail) {
+            // Filled and outlined, like the main tiles: adjacent
+            // same-colour miniatures would otherwise merge into
+            // one blob and the arrangement would stop reading.
             D2DFillRounded(rt, tr, (float)Dpi(3),
                            isPrimary ? colors.monitorPrimary
                                      : colors.monitorActive);
+            D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
         } else {
             D2DStrokeRounded(rt, tr, (float)Dpi(3), border, 1.0f);
         }
