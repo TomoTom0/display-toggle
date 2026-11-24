@@ -2444,6 +2444,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DpiUpdate(wParam);
         CreateFonts();
         ReapplyFonts();
+        // Remeasure the profile rows at the new DPI here, not only
+        // via the WM_SIZE the suggested rect usually triggers: if
+        // the size happens not to change, no WM_SIZE follows.
+        UpdateCardHeights();
         if (g_hEditProfileName)
             SendMessageW(g_hEditProfileName, EM_SETMARGINS,
                          EC_LEFTMARGIN | EC_RIGHTMARGIN,
