@@ -912,7 +912,7 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // dark bezel around a gradient display surface in this
         // display's own colour pair. The name and resolution sit
         // at the screen's top-left in white, the display's
-        // number chip at its bottom-left, and the primary's
+        // number chip at its bottom-right, and the primary's
         // gold star inside its top-right corner. Tiles still share edges exactly (the
         // layout computes them from cumulative coordinates); the
         // bezel is what keeps neighbours distinct where they meet.
@@ -938,36 +938,41 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
 
         int innerH = inner.bottom - inner.top;
+        // The name and the resolution identify the display, so
+        // both lines always show. Short tiles use a compact
+        // tier instead of dropping the resolution (a tile with
+        // no resolution read as if its size were unknown), and
+        // the number chip sits at the bottom-right so the two
+        // lines at the top-left never collide with it.
+        bool compact = innerH < Dpi(56);
         float nameSize = (float)Dpi(13);
         if (innerH >= Dpi(80)) {
             int sz = innerH / 6;
             if (sz > Dpi(18)) sz = Dpi(18);
             nameSize = (float)sz;
         }
+        if (compact) nameSize = (float)Dpi(10);
         IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
             DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
-        IDWriteTextFormat* resFmt = D2DTextFormat((float)Dpi(11),
+        IDWriteTextFormat* resFmt = D2DTextFormat(
+            (float)(compact ? Dpi(9) : Dpi(11)),
             DWRITE_FONT_WEIGHT_NORMAL);
         RECT nameRc = inner;
         nameRc.left += Dpi(12);
         nameRc.right -= isPrimary ? Dpi(30) : Dpi(12);
-        nameRc.top += Dpi(10);
-        nameRc.bottom = nameRc.top + (int)nameSize + Dpi(3);
+        nameRc.top += compact ? Dpi(6) : Dpi(10);
+        nameRc.bottom = nameRc.top + (int)nameSize + (compact ? Dpi(2) : Dpi(3));
         D2DDrawText(rt, name, nameRc, nameFmt, RGB(255, 255, 255),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        if (innerH >= Dpi(76)) {
-            // Only when the screen is tall enough for the name
-            // and resolution lines to sit clear of the chin (the
-            // smallest tile at the default window size otherwise
-            // crowds its own second line).
+        {
             std::wstring res = std::to_wstring(width) + L"x" +
                                std::to_wstring(height);
             RECT resRc = inner;
             resRc.left += Dpi(12);
             resRc.right -= Dpi(12);
             resRc.top = nameRc.bottom;
-            resRc.bottom = resRc.top + Dpi(15);
+            resRc.bottom = resRc.top + (compact ? Dpi(11) : Dpi(15));
             D2DDrawText(rt, res, resRc, resFmt, RGB(255, 255, 255),
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                         DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 0.85f);
@@ -975,7 +980,7 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         if (nameFmt) nameFmt->Release();
         if (resFmt) resFmt->Release();
 
-        // Number chip, bottom-left of the screen: the display's
+        // Number chip, bottom-right of the screen: the display's
         // number, so a tile can be told from another that shares
         // its name and matched to the display it shows.
         std::wstring num = std::to_wstring(index);
@@ -985,9 +990,9 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         int chipH = Dpi(17);
         int chipW = (int)(tw + 0.5f) + Dpi(10);
         if (chipW < chipH) chipW = chipH;
-        RECT chip = { inner.left + Dpi(10),
+        RECT chip = { inner.right - Dpi(10) - chipW,
                       inner.bottom - Dpi(9) - chipH,
-                      inner.left + Dpi(10) + chipW,
+                      inner.right - Dpi(10),
                       inner.bottom - Dpi(9) };
         D2DFillRounded(rt, chip, (float)Dpi(6), RGB(255, 255, 255), 0.30f);
         D2DDrawText(rt, num, chip, chipFmt, RGB(255, 255, 255));
