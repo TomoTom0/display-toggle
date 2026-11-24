@@ -541,7 +541,7 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         glyph = L"\uE923";  // ChromeRestore
     IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(12),
         DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
-    IDWriteTextFormat* labelFmt = D2DTextFormat((float)Dpi(14),
+    IDWriteTextFormat* labelFmt = D2DTextFormat((float)Dpi(13),
         DWRITE_FONT_WEIGHT_NORMAL);
     float glyphW = glyph ? D2DMeasureText(iconFmt, std::wstring(glyph, 1)) : 0;
     float textW = hasLabel ? D2DMeasureText(labelFmt, label) : 0;
@@ -906,30 +906,30 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // bezel is what keeps neighbours distinct where they meet.
         const auto& tcols = ThemeGetColors();
         const TileGradient& grad = ThemeGetTileGradient(index);
-        float brad = (float)Dpi(9);
+        float brad = (float)Dpi(7);
         // A soft shadow under the monitor, then the monitor
-        // itself: a dark bezel with a deeper chin at the bottom,
-        // like the physical screens in the chosen design. The
-        // outer box is still the exact cumulative tile, so
-        // neighbours share edges exactly; the bezel and chin are
-        // inside it.
+        // itself: a thin dark bezel with a slightly deeper chin
+        // at the bottom, like the physical screens in the chosen
+        // design. The outer box is still the exact cumulative
+        // tile, so neighbours share edges exactly; the bezel and
+        // chin are inside it.
         RECT shadow = box;
-        OffsetRect(&shadow, 0, Dpi(5));
-        D2DFillRounded(rt, shadow, brad, RGB(30, 27, 46), 0.20f);
+        OffsetRect(&shadow, 0, Dpi(4));
+        D2DFillRounded(rt, shadow, brad, RGB(30, 27, 46), 0.16f);
         D2DFillRounded(rt, box, brad, tcols.bezel);
         RECT inner = box;
-        int bez = Dpi(5);
+        int bez = Dpi(3);
         inner.left += bez;
         inner.top += bez;
         inner.right -= bez;
-        inner.bottom -= Dpi(13);
+        inner.bottom -= Dpi(8);
         D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
 
         int innerH = inner.bottom - inner.top;
         float nameSize = (float)Dpi(13);
         if (innerH >= Dpi(80)) {
             int sz = innerH / 6;
-            if (sz > Dpi(20)) sz = Dpi(20);
+            if (sz > Dpi(18)) sz = Dpi(18);
             nameSize = (float)sz;
         }
         IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
@@ -937,19 +937,23 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         IDWriteTextFormat* resFmt = D2DTextFormat((float)Dpi(11),
             DWRITE_FONT_WEIGHT_NORMAL);
         RECT nameRc = inner;
-        nameRc.left += Dpi(9);
-        nameRc.right -= isPrimary ? Dpi(30) : Dpi(9);
-        nameRc.top += Dpi(7);
-        nameRc.bottom = nameRc.top + (int)nameSize + Dpi(6);
+        nameRc.left += Dpi(12);
+        nameRc.right -= isPrimary ? Dpi(30) : Dpi(12);
+        nameRc.top += Dpi(10);
+        nameRc.bottom = nameRc.top + (int)nameSize + Dpi(3);
         D2DDrawText(rt, name, nameRc, nameFmt, RGB(255, 255, 255),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        if (innerH >= Dpi(52)) {
+        if (innerH >= Dpi(76)) {
+            // Only when the screen is tall enough for name +
+            // resolution + the corner chip without the lines
+            // colliding (the smallest tile at the default window
+            // size otherwise overprints its own chip).
             std::wstring res = std::to_wstring(width) + L"x" +
                                std::to_wstring(height);
             RECT resRc = inner;
-            resRc.left += Dpi(9);
-            resRc.right -= Dpi(9);
+            resRc.left += Dpi(12);
+            resRc.right -= Dpi(12);
             resRc.top = nameRc.bottom;
             resRc.bottom = resRc.top + Dpi(15);
             D2DDrawText(rt, res, resRc, resFmt, RGB(255, 255, 255),
@@ -968,10 +972,10 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         int chipH = Dpi(17);
         int chipW = (int)(tw + 0.5f) + Dpi(10);
         if (chipW < chipH) chipW = chipH;
-        RECT chip = { inner.left + Dpi(7),
-                      inner.bottom - Dpi(7) - chipH,
-                      inner.left + Dpi(7) + chipW,
-                      inner.bottom - Dpi(7) };
+        RECT chip = { inner.left + Dpi(10),
+                      inner.bottom - Dpi(9) - chipH,
+                      inner.left + Dpi(10) + chipW,
+                      inner.bottom - Dpi(9) };
         D2DFillRounded(rt, chip, (float)Dpi(6), RGB(255, 255, 255), 0.30f);
         D2DDrawText(rt, num, chip, chipFmt, RGB(255, 255, 255));
         if (chipFmt) chipFmt->Release();
@@ -1564,11 +1568,11 @@ static void SetStatus(const std::wstring& text) {
     InvalidateRect(g_hStatus, NULL, TRUE);
 }
 
-// The idle status line, in the sample's form: state, then how many
-// displays are connected.
+// The idle status: just the state. How many displays are
+// connected is already on the stage itself; repeating it in
+// the pill only crowded the bottom-right with text.
 static void SetIdleStatus() {
-    SetStatus(L"Ready \u2022 " + std::to_wstring(g_presentDisplays.size()) +
-              L" displays connected");
+    SetStatus(L"Ready");
 }
 
 // --- Loadability check ---
@@ -2708,7 +2712,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int btnW1 = Dpi(72);
         int btnW2 = Dpi(80);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
-        int statusW = Dpi(196);
+        int statusW = Dpi(150);
         int statusX = pillRight - Dpi(12) - statusW;
         int buttonsX = statusX - Dpi(8) - buttonsW;
         int fieldX = pillX + Dpi(12);
@@ -2716,7 +2720,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (fieldW < Dpi(80)) {
             // Narrow window: the status pill gives up width
             // before the name field is squeezed.
-            statusW = Dpi(150);
+            statusW = Dpi(120);
             statusX = pillRight - Dpi(12) - statusW;
             buttonsX = statusX - Dpi(8) - buttonsW;
             fieldW = buttonsX - btnGap - fieldX;
@@ -2811,11 +2815,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
                 RECT iconRc = { Dpi(14), textY, Dpi(14) + Dpi(24),
                                 textY + textH };
-                D2DDrawText(rt, L"\uE7F4", iconRc, iconFmt, colors.textDim,
+                D2DDrawText(rt, L"\uE7F4", iconRc, iconFmt, colors.accent,
                             DWRITE_TEXT_ALIGNMENT_LEADING);
                 if (iconFmt) iconFmt->Release();
-                IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(14),
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(15),
+                    DWRITE_FONT_WEIGHT_NORMAL,
                     L"Segoe UI Variable Display");
                 RECT titleRc = { Dpi(14) + Dpi(28), textY,
                                  g_headerRect.right - Dpi(200),
