@@ -2596,7 +2596,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
         // === The rail: profile rows on one glass surface ===
-        int railY = Dpi(56);
+        int railY = Dpi(14);
         int railBottom = toolbarY - Dpi(12);
         int railH = railBottom - railY;
         if (railH < Dpi(60)) railH = Dpi(60);
@@ -2699,12 +2699,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // Direct2D: the stage gradient over the whole window, the
         // shadows under the floating glass surfaces (the rail, the
         // details bar, the toolbar - the surfaces themselves are
-        // child windows or are painted here), the title pill at
-        // the top-left (drawn, not a control - the borderless
-        // header has no caption for the system to typeset), and
-        // the name field's frame (the edit itself is borderless;
-        // its outline is drawn around it here, accent while it
-        // has focus). Child windows paint over all of it.
+        // child windows or are painted here), and the name field's
+        // frame (the edit itself is borderless; its outline is
+        // drawn around it here, accent while it has focus). There
+        // is no in-window title: a lone "Display" in the corner
+        // named nothing and labelled nothing. Child windows paint
+        // over all of it.
         LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
         HDC hdc = GetDC(hwnd);
         const auto& colors = ThemeGetColors();
@@ -2722,24 +2722,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 D2DStrokeRounded(rt, g_panelRect, (float)Dpi(16),
                     BlendColor(colors.controlBorder, colors.glass, 0.5), 1.0f);
             }
-            // The title pill: a glass capsule with a monitor glyph.
-            RECT pill = { Dpi(14), Dpi(10), Dpi(14) + Dpi(148), Dpi(10) + Dpi(34) };
-            D2DShadow(rt, pill, (float)Dpi(17));
-            D2DFillRounded(rt, pill, (float)Dpi(17), colors.glass);
-            IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(15),
-                DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
-            RECT iconRc = { pill.left + Dpi(13), pill.top,
-                            pill.left + Dpi(36), pill.bottom };
-            D2DDrawText(rt, L"\uE7F4", iconRc, iconFmt, colors.textDim,
-                        DWRITE_TEXT_ALIGNMENT_LEADING);
-            if (iconFmt) iconFmt->Release();
-            IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(15),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
-            RECT titleRc = { pill.left + Dpi(38), pill.top,
-                             pill.right - Dpi(8), pill.bottom };
-            D2DDrawText(rt, L"Display", titleRc, titleFmt, colors.text,
-                        DWRITE_TEXT_ALIGNMENT_LEADING);
-            if (titleFmt) titleFmt->Release();
             if (g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
                 RECT erc;
                 GetWindowRect(g_hEditProfileName, &erc);
