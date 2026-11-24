@@ -2600,50 +2600,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetRoundedRegion(g_hProfileList, RAIL_W, railH, Dpi(14));
         g_railRect = { PAD, railY, PAD + RAIL_W, railY + railH };
 
-        // === Stage column: arrangement, details, toolbar ===
-        int detailTextH = Dpi(84);
-        // Small window: the layout and the details take turns in
-        // the stage area behind a tab switch, each with the full
-        // area. A larger window stacks them: the arrangement, a
-        // floating details bar under it, and the toolbar below.
-        bool tabbed = H < Dpi(560);
+        // === Stage column: the arrangement fills it, above the ===
+        // toolbar. There is no details table: everything it listed
+        // is already on the screens themselves (number, name,
+        // resolution) or in the arrangement's geometry (position),
+        // so the table only repeated the stage in text.
         int ctrlRowY = toolbarY + (TOOL_H - BTN_H) / 2;
         g_detailRect = {};
-        if (tabbed) {
-            int tabY = Dpi(14);
-            int tabH = toolbarY - Dpi(12) - tabY;
-            if (tabH < Dpi(120)) tabH = Dpi(120);
-            MoveWindow(g_hTab, rightX, tabY, rightW, tabH, TRUE);
-            ShowWindow(g_hTab, SW_SHOW);
-            RECT trc = { 0, 0, rightW, tabH };
-            SendMessageW(g_hTab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
-            int dx = rightX + trc.left, dy = tabY + trc.top;
-            int dw = trc.right - trc.left, dh = trc.bottom - trc.top;
-            int sel = (int)SendMessageW(g_hTab, TCM_GETCURSEL, 0, 0);
-            if (sel == 1) {
-                MoveWindow(g_hDetailsList, dx, dy, dw, dh, TRUE);
-                // The tab area is rectangular: drop the rounded
-                // region the stacked layout gave the list.
-                SetWindowRgn(g_hDetailsList, NULL, TRUE);
-                ShowWindow(g_hDetailsList, SW_SHOW);
-                ShowWindow(g_hLayout, SW_HIDE);
-            } else {
-                MoveWindow(g_hLayout, dx, dy, dw, dh, TRUE);
-                ShowWindow(g_hLayout, SW_SHOW);
-                ShowWindow(g_hDetailsList, SW_HIDE);
-            }
-        } else {
-            ShowWindow(g_hTab, SW_HIDE);
-            ShowWindow(g_hLayout, SW_SHOW);
-            ShowWindow(g_hDetailsList, SW_SHOW);
-            int detailY = toolbarY - Dpi(12) - detailTextH;
-            int layoutH = detailY - Dpi(12) - Dpi(14);
+        ShowWindow(g_hTab, SW_HIDE);
+        ShowWindow(g_hDetailsList, SW_HIDE);
+        ShowWindow(g_hLayout, SW_SHOW);
+        {
+            int layoutH = toolbarY - Dpi(12) - Dpi(14);
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
             MoveWindow(g_hLayout, rightX, Dpi(14), rightW, layoutH, TRUE);
-            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
-            SetRoundedRegion(g_hDetailsList, rightW, detailTextH, Dpi(12));
-            g_detailRect = { rightX, detailY, rightX + rightW,
-                             detailY + detailTextH };
         }
 
         // The toolbar bar wraps the controls row and the status.
@@ -2653,16 +2623,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_panelRect.bottom = toolbarY + TOOL_H + Dpi(5);
 
         // Controls row inside the bar: [name] [Save] [Load] [Edit],
-        // with the status line at the bar's right end.
-        int statusW = Dpi(235);
+        // with the status line at the bar's right end. When the
+        // bar is narrow the status gives up its width first and
+        // the name field flexes; the buttons keep their size and
+        // never slide over the field.
         int btnW1 = Dpi(72);
         int btnW2 = Dpi(80);
         int btnGap = Dpi(6);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
+        int statusW = rightW - buttonsW - Dpi(8) - Dpi(140);
+        if (statusW > Dpi(235)) statusW = Dpi(235);
+        if (statusW < Dpi(90)) statusW = Dpi(90);
         int inputX = rightX;
         int buttonsX = rightX + rightW - statusW - Dpi(8) - buttonsW;
         int inputW = buttonsX - inputX - GAP;
-        if (inputW < Dpi(80)) inputW = Dpi(80);
+        if (inputW < Dpi(60)) inputW = Dpi(60);
 
         MoveWindow(g_hEditProfileName, inputX, ctrlRowY, inputW, BTN_H, TRUE);
         SetRoundedRegion(g_hEditProfileName, inputW, BTN_H, Dpi(10));
