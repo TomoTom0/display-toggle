@@ -911,8 +911,9 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // Canvas design: the tile is a physical screen - a thin
         // dark bezel around a gradient display surface in this
         // display's own colour pair. The name and resolution sit
-        // at the screen's top-left in white, and the primary's
-        // gold star rides the top-right corner. Tiles still share edges exactly (the
+        // at the screen's top-left in white, the display's
+        // number chip at its bottom-left, and the primary's
+        // gold star inside its top-right corner. Tiles still share edges exactly (the
         // layout computes them from cumulative coordinates); the
         // bezel is what keeps neighbours distinct where they meet.
         const auto& tcols = ThemeGetColors();
@@ -974,11 +975,30 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         if (nameFmt) nameFmt->Release();
         if (resFmt) resFmt->Release();
 
+        // Number chip, bottom-left of the screen: the display's
+        // number, so a tile can be told from another that shares
+        // its name and matched to the display it shows.
+        std::wstring num = std::to_wstring(index);
+        IDWriteTextFormat* chipFmt = D2DTextFormat((float)Dpi(11),
+            DWRITE_FONT_WEIGHT_BOLD);
+        float tw = D2DMeasureText(chipFmt, num);
+        int chipH = Dpi(17);
+        int chipW = (int)(tw + 0.5f) + Dpi(10);
+        if (chipW < chipH) chipW = chipH;
+        RECT chip = { inner.left + Dpi(10),
+                      inner.bottom - Dpi(9) - chipH,
+                      inner.left + Dpi(10) + chipW,
+                      inner.bottom - Dpi(9) };
+        D2DFillRounded(rt, chip, (float)Dpi(6), RGB(255, 255, 255), 0.30f);
+        D2DDrawText(rt, num, chip, chipFmt, RGB(255, 255, 255));
+        if (chipFmt) chipFmt->Release();
+
         if (isPrimary) {
-            // The gold star straddles the monitor's top-right
-            // corner, as in the chosen design.
-            DrawScreenStar(rt, (float)(box.right - Dpi(1)),
-                           (float)(box.top + Dpi(1)), (float)Dpi(12),
+            // The gold star sits wholly inside the monitor's
+            // top-right corner: on a corner shared with the
+            // neighbouring tile it read as belonging to either.
+            DrawScreenStar(rt, (float)(box.right - Dpi(15)),
+                           (float)(box.top + Dpi(15)), (float)Dpi(12),
                            RGB(245, 183, 49));
         }
         return;
