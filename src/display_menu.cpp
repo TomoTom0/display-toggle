@@ -365,13 +365,50 @@ static void DrawPrimaryBadge(HDC hdc, const RECT& box) {
     DeleteObject(hBadge);
 }
 
+// Index badge: the display's number as a small filled chip in the
+// tile's top-right corner (the primary star sits top-left). The
+// number is part of the tile's furniture, not of the name line, so
+// the name is typeset on its own and the number never competes with
+// it for the line's width.
+static void DrawIndexBadge(HDC hdc, const RECT& box, int index, COLORREF chipColor) {
+    std::wstring num = std::to_wstring(index);
+    HFONT hBadgeFont = CreateFontW(-Dpi(10), 0, 0, 0, FW_BOLD, FALSE, FALSE,
+                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                   CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                   DEFAULT_PITCH, L"Segoe UI");
+    HFONT hOldF = (HFONT)SelectObject(hdc, hBadgeFont);
+    SIZE sz = {};
+    GetTextExtentPoint32W(hdc, num.c_str(), (int)num.size(), &sz);
+    int chipH = Dpi(16);
+    int chipW = sz.cx + Dpi(9);
+    if (chipW < chipH) chipW = chipH;
+    int x1 = box.right - Dpi(4), y0 = box.top + Dpi(4);
+    int x0 = x1 - chipW, y1 = y0 + chipH;
+    HBRUSH hChip = CreateSolidBrush(chipColor);
+    HPEN hChipPen = CreatePen(PS_SOLID, 1, chipColor);
+    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hChip);
+    HPEN hOldP = (HPEN)SelectObject(hdc, hChipPen);
+    RoundRect(hdc, x0, y0, x1, y1, Dpi(6), Dpi(6));
+    SelectObject(hdc, hOldP);
+    SelectObject(hdc, hOldB);
+    DeleteObject(hChipPen);
+    DeleteObject(hChip);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+    RECT txtRc = { x0, y0, x1, y1 };
+    DrawTextW(hdc, num.c_str(), -1, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, hOldF);
+    DeleteObject(hBadgeFont);
+}
+
 // One monitor tile: a bezel in the frame colour around a screen
 // area, with the name and resolution typeset inside the screen -
-// "#<index> <name>" on the main line, the resolution beneath it in a
+// the name on the main line, the resolution beneath it in a
 // smaller, dimmer face. The text occupies fixed lines inside fixed
 // geometry, so a longer or shorter name changes nothing outside its
-// own line (it ellipsizes in place). The primary display takes the
-// primary palette and a star badge - a shape, not a text suffix.
+// own line (it ellipsizes in place). The index rides in a corner
+// badge, and the primary display takes the primary palette and a
+// star badge - shapes, not text suffixes.
 static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
                             const std::wstring& name, LONG width, LONG height,
                             COLORREF screenColor, COLORREF frameColor,
@@ -398,12 +435,14 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
     DeleteObject(hFrame);
 
     SetBkMode(hdc, TRANSPARENT);
-    std::wstring label = L"#" + std::to_wstring(index) + L" " + name;
+    const std::wstring& label = name;
     int innerH = scr.bottom - scr.top;
     HFONT hOldF = (HFONT)SelectObject(hdc, g_hFont);
     SetTextColor(hdc, textColor);
     if (innerH >= Dpi(40)) {
         RECT nameRc = scr;
+        nameRc.left += Dpi(6);
+        nameRc.right -= Dpi(6);
         nameRc.top += innerH / 6;
         nameRc.bottom = nameRc.top + (innerH / 3 > Dpi(16) ? innerH / 3 : Dpi(16));
         DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -416,6 +455,8 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
         SetTextColor(hdc, dimColor);
         std::wstring res = std::to_wstring(width) + L"x" + std::to_wstring(height);
         RECT resRc = scr;
+        resRc.left += Dpi(6);
+        resRc.right -= Dpi(6);
         resRc.top = nameRc.bottom;
         resRc.bottom = resRc.top + (innerH / 4 > Dpi(12) ? innerH / 4 : Dpi(12));
         DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -423,11 +464,15 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
         DeleteObject(hSmall);
     } else {
         // Too short for two lines: the name line alone, centred.
-        DrawTextW(hdc, label.c_str(), -1, &scr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT oneRc = scr;
+        oneRc.left += Dpi(6);
+        oneRc.right -= Dpi(6);
+        DrawTextW(hdc, label.c_str(), -1, &oneRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     SelectObject(hdc, hOldF);
 
     if (isPrimary) DrawPrimaryBadge(hdc, box);
+    DrawIndexBadge(hdc, box, index, frameColor);
 }
 
 static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
@@ -1207,15 +1252,49 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxes[i].mh < Dpi(24)) boxes[i].mh = Dpi(24);
     }
 
+    std::vector<RECT> rects;
+    for (auto& b : boxes) {
+        RECT r = { b.cx - b.mw / 2, b.cy - b.mh / 2,
+                   b.cx - b.mw / 2 + b.mw, b.cy - b.mh / 2 + b.mh };
+        rects.push_back(r);
+    }
+
+    // Fill: dead space that belongs to no display is an artefact of
+    // fitting a wide, short arrangement into the pane, not a property
+    // of the arrangement itself. Grow every tile in each direction
+    // until it meets a neighbour or the pane's edge, so adjacent
+    // displays touch and the arrangement fills its frame. Growth
+    // only ever stops AT an obstacle, so tiles can touch but never
+    // overlap; a few passes settle staggered layouts, where growing
+    // one tile widens the span another tile can grow across.
+    RECT fill = { Dpi(8), Dpi(8), rc.right - Dpi(8), rc.bottom - Dpi(8) };
+    for (int pass = 0; pass < 4; pass++) {
+        bool grew = false;
+        for (size_t i = 0; i < rects.size(); i++) {
+            RECT& r = rects[i];
+            int limL = fill.left, limR = fill.right, limT = fill.top, limB = fill.bottom;
+            for (size_t j = 0; j < rects.size(); j++) {
+                if (j == i) continue;
+                const RECT& o = rects[j];
+                bool ySpan = o.top < r.bottom && r.top < o.bottom;
+                bool xSpan = o.left < r.right && r.left < o.right;
+                if (ySpan && o.right <= r.left && o.right > limL) limL = o.right;
+                if (ySpan && o.left >= r.right && o.left < limR) limR = o.left;
+                if (xSpan && o.bottom <= r.top && o.bottom > limT) limT = o.bottom;
+                if (xSpan && o.top >= r.bottom && o.top < limB) limB = o.top;
+            }
+            if (limL < r.left) { r.left = limL; grew = true; }
+            if (limR > r.right) { r.right = limR; grew = true; }
+            if (limT < r.top) { r.top = limT; grew = true; }
+            if (limB > r.bottom) { r.bottom = limB; grew = true; }
+        }
+        if (!grew) break;
+    }
+
     int index = 0;
     for (auto& d : g_currentDisplays) {
-        Box& b = boxes[index];
-        int mx = b.cx - b.mw / 2;
-        int my = b.cy - b.mh / 2;
-
         bool isPrimary = (d.x == 0 && d.y == 0);
-        RECT boxRc = { mx, my, mx + b.mw, my + b.mh };
-        DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
+        DrawMonitorTile(hdc, rects[index], index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
                         Dpi(2), false, isPrimary, colors.text, colors.textDim);
