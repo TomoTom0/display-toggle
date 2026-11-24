@@ -1084,17 +1084,6 @@ static void GeneratePresentDefaultName() {
     SetWindowTextW(g_hEditProfileName, buf);
 }
 
-// Re-run the main window's child layout at its current size, so
-// the layout pane re-fits itself when the displayed set changes
-// (its height depends on the arrangement's aspect ratio).
-static void RelayoutMain() {
-    if (!g_hMainWnd) return;
-    RECT rc;
-    GetClientRect(g_hMainWnd, &rc);
-    SendMessageW(g_hMainWnd, WM_SIZE, SIZE_RESTORED,
-                 MAKELPARAM(rc.right - rc.left, rc.bottom - rc.top));
-}
-
 static void SelectPresent() {
     g_isPresentSelected = true;
     g_selectedProfile.clear();
@@ -1105,7 +1094,6 @@ static void SelectPresent() {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, FALSE);
     EnableWindow(g_hBtnEdit, FALSE);
-    RelayoutMain();
 }
 
 static void SelectProfile(const std::wstring& name) {
@@ -1119,7 +1107,6 @@ static void SelectProfile(const std::wstring& name) {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, loadable);
     EnableWindow(g_hBtnEdit, TRUE);
-    RelayoutMain();
 }
 
 // --- Menu bar creation ---
@@ -1781,37 +1768,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
 
         int layoutY = PAD + LABEL_H + GAP;
+        // The details list takes exactly the height it needs (header
+        // + all rows); the layout - the main content - takes
+        // everything else. The list must never grow at the layout's
+        // expense: extra list height is just empty table.
         int detailTextH = Dpi(140);
         int controlsH = LABEL_H + GAP + BTN_H + GAP;
         int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
         if (layoutH < Dpi(80)) layoutH = Dpi(80);
-
-        // The layout pane only needs the height the arrangement
-        // occupies at this width when drawn at its true aspect
-        // ratio. A wide, short row of displays in a tall pane is
-        // mostly dead space above and below the tiles, so cap the
-        // pane at the needed height and give the rest to the
-        // details list.
-        if (!g_currentDisplays.empty()) {
-            LONG bMinX = 0, bMinY = 0, bMaxX = 0, bMaxY = 0;
-            for (auto& d : g_currentDisplays) {
-                if (d.x < bMinX) bMinX = d.x;
-                if (d.y < bMinY) bMinY = d.y;
-                if (d.x + d.width > bMaxX) bMaxX = d.x + d.width;
-                if (d.y + d.height > bMaxY) bMaxY = d.y + d.height;
-            }
-            LONG tW = bMaxX - bMinX, tH = bMaxY - bMinY;
-            if (tW > 0 && tH > 0) {
-                int drawW = rightW - Dpi(40);
-                if (drawW < Dpi(40)) drawW = Dpi(40);
-                int needH = (int)(drawW * (double)tH / tW) + Dpi(40);
-                if (needH < layoutH) {
-                    detailTextH += layoutH - needH;
-                    layoutH = needH;
-                }
-                if (layoutH < Dpi(80)) layoutH = Dpi(80);
-            }
-        }
 
         MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
 
@@ -1834,8 +1798,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
 
-        // Details list (at least header + 4 rows; grows with any
-        // height the layout pane frees)
+        // Details list (header + 4 rows without scrolling)
         int detailY = ctrlRowY + BTN_H + GAP;
         MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
         if (g_hDetailsList) {
