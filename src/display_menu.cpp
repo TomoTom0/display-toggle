@@ -83,10 +83,11 @@ static HWND g_hBtnAdv;
 static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
-// The floating glass surfaces of the canvas design, set by
-// WM_SIZE and painted (or shadowed) in WM_PAINT: the toolbar bar
-// behind the controls row, the profile rail, and the details bar.
+// The glass surfaces of the canvas design, set by WM_SIZE and
+// painted (or shadowed) in WM_PAINT: the header bar across the
+// top, the profile rail, and the details bar.
 static RECT g_panelRect = {};
+static RECT g_headerRect = {};
 static RECT g_railRect = {};
 static RECT g_detailRect = {};
 // Profile-card row height (already DPI-scaled), fitted by WM_SIZE
@@ -2568,89 +2569,78 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const int BTN_H = Dpi(34);
         const int TOOL_H = Dpi(52);
 
-        // Canvas composition: a floating profile rail on the left,
-        // the arrangement stage filling the rest, and a floating
-        // toolbar bar along the bottom holding the name field, the
-        // buttons and the status line.
+        // Composition: a header bar across the top carrying the
+        // window controls; below it the profile column on the
+        // left and the arrangement stage on the right; a plain
+        // status line at the very bottom. The profile actions
+        // live in the profile column, under the list they act on:
+        // the name field at the column's full width, the buttons
+        // in their own row under it. Nothing is exiled to a
+        // floating bottom bar, and the name field's width never
+        // depends on the window's width.
         const int RAIL_W = Dpi(208);
-        int toolbarY = H - PAD - TOOL_H;
-        if (toolbarY < Dpi(200)) toolbarY = Dpi(200);
+        const int HEADER_H = Dpi(46);
+        const int STATUS_H = Dpi(26);
+        int contentY = HEADER_H + Dpi(12);
+        int contentBottom = H - STATUS_H - Dpi(6);
         int rightX = PAD + RAIL_W + Dpi(16);
         int rightW = W - rightX - PAD;
         if (rightW < Dpi(200)) rightW = Dpi(200);
+        (void)TOOL_H;
 
-        // === Header chrome: gear and the window controls float ===
-        // on the stage at the top-right. (The title is a painted
-        // glass pill at the top-left, see WM_PAINT.)
+        // === Header bar and its controls ===
+        g_headerRect = { 0, 0, W, HEADER_H };
         int capW = Dpi(38), capH = Dpi(30), capGap = Dpi(4);
+        int capY = (HEADER_H - capH) / 2;
         int closeX = W - PAD - capW;
-        MoveWindow(g_hBtnClose, closeX, Dpi(10), capW, capH, TRUE);
-        MoveWindow(g_hBtnMax, closeX - capGap - capW, Dpi(10), capW, capH, TRUE);
-        MoveWindow(g_hBtnMin, closeX - 2 * (capGap + capW), Dpi(10), capW, capH, TRUE);
+        MoveWindow(g_hBtnClose, closeX, capY, capW, capH, TRUE);
+        MoveWindow(g_hBtnMax, closeX - capGap - capW, capY, capW, capH, TRUE);
+        MoveWindow(g_hBtnMin, closeX - 2 * (capGap + capW), capY, capW, capH, TRUE);
         MoveWindow(g_hBtnAdv, closeX - 2 * (capGap + capW) - Dpi(8) - Dpi(32),
-                   Dpi(11), Dpi(32), Dpi(28), TRUE);
+                   (HEADER_H - Dpi(28)) / 2, Dpi(32), Dpi(28), TRUE);
         SetRoundedRegion(g_hBtnClose, capW, capH, Dpi(8));
         SetRoundedRegion(g_hBtnMax, capW, capH, Dpi(8));
         SetRoundedRegion(g_hBtnMin, capW, capH, Dpi(8));
         SetRoundedRegion(g_hBtnAdv, Dpi(32), Dpi(28), Dpi(8));
         InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === The rail: profile rows on one glass surface ===
-        int railY = Dpi(14);
-        int railBottom = toolbarY - Dpi(12);
-        int railH = railBottom - railY;
-        if (railH < Dpi(60)) railH = Dpi(60);
-        MoveWindow(g_hProfileList, PAD, railY, RAIL_W, railH, TRUE);
-        SetRoundedRegion(g_hProfileList, RAIL_W, railH, Dpi(14));
-        g_railRect = { PAD, railY, PAD + RAIL_W, railY + railH };
+        // === Profile column: list, then the name field and the ===
+        // buttons anchored at the column's bottom.
+        int btnGap = Dpi(6);
+        int btnRowY = contentBottom - BTN_H;
+        int nameY = btnRowY - btnGap - BTN_H;
+        int listH = nameY - Dpi(10) - contentY;
+        if (listH < Dpi(60)) listH = Dpi(60);
+        MoveWindow(g_hProfileList, PAD, contentY, RAIL_W, listH, TRUE);
+        SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(14));
+        g_railRect = { PAD, contentY, PAD + RAIL_W, contentBottom };
+        g_panelRect = {};
 
-        // === Stage column: the arrangement fills it, above the ===
-        // toolbar. There is no details table: everything it listed
-        // is already on the screens themselves (number, name,
+        MoveWindow(g_hEditProfileName, PAD, nameY, RAIL_W, BTN_H, TRUE);
+        SetRoundedRegion(g_hEditProfileName, RAIL_W, BTN_H, Dpi(10));
+        int btnW = (RAIL_W - 2 * btnGap) / 3;
+        int btnWLast = RAIL_W - 2 * btnGap - 2 * btnW;
+        MoveWindow(g_hBtnSave, PAD, btnRowY, btnW, BTN_H, TRUE);
+        MoveWindow(g_hBtnLoad, PAD + btnW + btnGap, btnRowY, btnW, BTN_H, TRUE);
+        MoveWindow(g_hBtnEdit, PAD + 2 * btnW + 2 * btnGap, btnRowY, btnWLast, BTN_H, TRUE);
+        SetRoundedRegion(g_hBtnSave, btnW, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnLoad, btnW, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnEdit, btnWLast, BTN_H, Dpi(10));
+
+        // === Stage: the arrangement fills the right column. ===
+        // There is no details table: everything it listed is
+        // already on the screens themselves (number, name,
         // resolution) or in the arrangement's geometry (position),
         // so the table only repeated the stage in text.
-        int ctrlRowY = toolbarY + (TOOL_H - BTN_H) / 2;
         g_detailRect = {};
         ShowWindow(g_hTab, SW_HIDE);
         ShowWindow(g_hDetailsList, SW_HIDE);
         ShowWindow(g_hLayout, SW_SHOW);
         {
-            int layoutH = toolbarY - Dpi(12) - Dpi(14);
+            int layoutH = contentBottom - contentY;
             if (layoutH < Dpi(80)) layoutH = Dpi(80);
-            MoveWindow(g_hLayout, rightX, Dpi(14), rightW, layoutH, TRUE);
+            MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
         }
-
-        // The toolbar bar wraps the controls row and the status.
-        g_panelRect.left = rightX - Dpi(12);
-        g_panelRect.top = toolbarY - Dpi(5);
-        g_panelRect.right = rightX + rightW + Dpi(12);
-        g_panelRect.bottom = toolbarY + TOOL_H + Dpi(5);
-
-        // Controls row inside the bar: [name] [Save] [Load] [Edit],
-        // with the status line at the bar's right end. When the
-        // bar is narrow the status gives up its width first and
-        // the name field flexes; the buttons keep their size and
-        // never slide over the field.
-        int btnW1 = Dpi(72);
-        int btnW2 = Dpi(80);
-        int btnGap = Dpi(6);
-        int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
-        int statusW = rightW - buttonsW - Dpi(8) - Dpi(140);
-        if (statusW > Dpi(235)) statusW = Dpi(235);
-        if (statusW < Dpi(90)) statusW = Dpi(90);
-        int inputX = rightX;
-        int buttonsX = rightX + rightW - statusW - Dpi(8) - buttonsW;
-        int inputW = buttonsX - inputX - GAP;
-        if (inputW < Dpi(60)) inputW = Dpi(60);
-
-        MoveWindow(g_hEditProfileName, inputX, ctrlRowY, inputW, BTN_H, TRUE);
-        SetRoundedRegion(g_hEditProfileName, inputW, BTN_H, Dpi(10));
-        MoveWindow(g_hBtnSave, buttonsX, ctrlRowY, btnW1, BTN_H, TRUE);
-        MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
-        MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
-        SetRoundedRegion(g_hBtnSave, btnW1, BTN_H, Dpi(10));
-        SetRoundedRegion(g_hBtnLoad, btnW1, BTN_H, Dpi(10));
-        SetRoundedRegion(g_hBtnEdit, btnW2, BTN_H, Dpi(10));
 
         UpdateCardHeights();
 
@@ -2669,9 +2659,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
         }
 
-        // Status line, inside the toolbar bar at its right end.
-        MoveWindow(g_hStatus, rightX + rightW - statusW,
-                   toolbarY + (TOOL_H - Dpi(24)) / 2, statusW, Dpi(24), TRUE);
+        // Status line: a plain strip along the very bottom.
+        MoveWindow(g_hStatus, PAD, H - STATUS_H, W - 2 * PAD, Dpi(20), TRUE);
         return 0;
     }
     case WM_MEASUREITEM: {
@@ -2712,6 +2701,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hwnd, &crc);
         if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
             D2DFillStage(rt, crc, 0, 0, crc.right, crc.bottom);
+            // The header bar: a defined strip across the top that
+            // the window controls sit on, not bare gradient.
+            if (g_headerRect.right > g_headerRect.left) {
+                D2DFillRectC(rt, g_headerRect, colors.glass);
+                RECT edge = { g_headerRect.left, g_headerRect.bottom - 1,
+                              g_headerRect.right, g_headerRect.bottom };
+                D2DFillRectC(rt, edge,
+                    BlendColor(colors.controlBorder, colors.glass, 0.5));
+            }
             if (g_railRect.right > g_railRect.left)
                 D2DShadow(rt, g_railRect, (float)Dpi(14));
             if (g_detailRect.right > g_detailRect.left)
