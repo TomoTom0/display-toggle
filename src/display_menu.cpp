@@ -964,7 +964,16 @@ static void RefreshProfileList() {
     for (auto& p : profiles) {
         auto displays = GetProfileDisplayList(p.name);
         int available = CountAvailableDisplays(ToDisplayIds(displays), ToDisplayIds(g_presentDisplays));
-        std::wstring entry = p.name + L"  (" + std::to_wstring(available) + L"/" + std::to_wstring(p.displayCount) + L")";
+        // Availability in words, not a bare "2/4" fraction: all of the
+        // profile's displays connected reads like the present entry,
+        // a partial match says how many of them are available.
+        std::wstring entry;
+        if (available == (int)p.displayCount) {
+            entry = p.name + L"  (" + std::to_wstring(p.displayCount) + L" displays)";
+        } else {
+            entry = p.name + L"  (" + std::to_wstring(available) + L" of " +
+                    std::to_wstring(p.displayCount) + L" displays available)";
+        }
         int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)entry.c_str());
         SendMessageW(g_hProfileList, LB_SETITEMDATA, idx, (LPARAM)new std::wstring(p.name));
     }
@@ -1156,22 +1165,56 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     int offX = pad + (int)((drawW - totalW * scale) / 2);
     int offY = pad + (int)((drawH - totalH * scale) / 2);
 
+    // Centres and sizes first. A strictly proportional box for a much
+    // smaller display is too small to identify, so a minimum size is
+    // enforced around its centre - the same compromise the OS display
+    // settings make.
+    struct Box { int cx, cy, mw, mh; };
+    std::vector<Box> boxes;
+    for (auto& d : g_currentDisplays) {
+        int pw = (int)(d.width * scale);
+        int ph = (int)(d.height * scale);
+        Box b;
+        b.cx = offX + (int)((d.x - minX) * scale) + pw / 2;
+        b.cy = offY + (int)((d.y - minY) * scale) + ph / 2;
+        b.mw = pw < Dpi(84) ? Dpi(84) : pw;
+        b.mh = ph < Dpi(46) ? Dpi(46) : ph;
+        boxes.push_back(b);
+    }
+    // A grown box must not swallow its neighbour: cap each box at the
+    // midpoint towards any neighbour whose real range overlaps on the
+    // other axis, so tiles can touch but never overlap.
+    for (size_t i = 0; i < boxes.size(); i++) {
+        auto& di = g_currentDisplays[i];
+        for (size_t j = 0; j < boxes.size(); j++) {
+            if (i == j) continue;
+            auto& dj = g_currentDisplays[j];
+            bool yOverlap = di.y < dj.y + dj.height && dj.y < di.y + di.height;
+            bool xOverlap = di.x < dj.x + dj.width && dj.x < di.x + di.width;
+            if (yOverlap && boxes[j].cx != boxes[i].cx) {
+                int dist = boxes[j].cx - boxes[i].cx;
+                if (dist < 0) dist = -dist;
+                if (boxes[i].mw > dist - 1) boxes[i].mw = dist - 1;
+            }
+            if (xOverlap && boxes[j].cy != boxes[i].cy) {
+                int dist = boxes[j].cy - boxes[i].cy;
+                if (dist < 0) dist = -dist;
+                if (boxes[i].mh > dist - 1) boxes[i].mh = dist - 1;
+            }
+        }
+        // Never cap a tile out of existence.
+        if (boxes[i].mw < Dpi(40)) boxes[i].mw = Dpi(40);
+        if (boxes[i].mh < Dpi(24)) boxes[i].mh = Dpi(24);
+    }
+
     int index = 0;
     for (auto& d : g_currentDisplays) {
-        int mw = (int)(d.width * scale);
-        int mh = (int)(d.height * scale);
-        int cx = offX + (int)((d.x - minX) * scale) + mw / 2;
-        int cy = offY + (int)((d.y - minY) * scale) + mh / 2;
-        // A strictly proportional box for a much smaller display is too
-        // small to identify. Enforce a minimum size around its centre,
-        // the same compromise the OS display settings make.
-        if (mw < Dpi(84)) mw = Dpi(84);
-        if (mh < Dpi(46)) mh = Dpi(46);
-        int mx = cx - mw / 2;
-        int my = cy - mh / 2;
+        Box& b = boxes[index];
+        int mx = b.cx - b.mw / 2;
+        int my = b.cy - b.mh / 2;
 
         bool isPrimary = (d.x == 0 && d.y == 0);
-        RECT boxRc = { mx, my, mx + mw, my + mh };
+        RECT boxRc = { mx, my, mx + b.mw, my + b.mh };
         DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
