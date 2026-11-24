@@ -401,6 +401,12 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         edge = colors.controlBorder;
     }
     float radius = chrome ? (float)Dpi(6) : (float)(rc.bottom - rc.top);
+    // Paint the whole button rectangle with the surface it sits
+    // on first. Only the rounded shape was painted before, so the
+    // rectangle's corners kept whatever was underneath - the grey
+    // window ground on the white panel - and every button showed
+    // a rectangular ghost around its rounded shape.
+    D2DFillRectC(rt, rc, chrome ? colors.bg : colors.controlBg);
     if (!chrome) D2DShadow(rt, rc, radius);
     D2DFillRounded(rt, rc, radius, fill);
     if (!chrome) D2DStrokeRounded(rt, rc, radius, edge, 1.0f);
