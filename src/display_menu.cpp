@@ -1768,11 +1768,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
 
         int layoutY = PAD + LABEL_H + GAP;
-        // The details list takes exactly the height it needs (header
-        // + all rows); the layout - the main content - takes
-        // everything else. The list must never grow at the layout's
-        // expense: extra list height is just empty table.
-        int detailTextH = Dpi(140);
+        // The layout is the main content and takes the height. The
+        // details list is a compact table - header + 2 rows, the
+        // rest scrolls - and stays small even though that means not
+        // every row is visible at once: its rows duplicate what the
+        // tiles already show, so table height is the last thing
+        // space should be spent on, especially in a small window.
+        int detailTextH = Dpi(84);
         int controlsH = LABEL_H + GAP + BTN_H + GAP;
         int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
         if (layoutH < Dpi(80)) layoutH = Dpi(80);
@@ -1798,7 +1800,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
 
-        // Details list (header + 4 rows without scrolling)
+        // Details list (compact: header + 2 rows, rest scrolls)
         int detailY = ctrlRowY + BTN_H + GAP;
         MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
         if (g_hDetailsList) {
