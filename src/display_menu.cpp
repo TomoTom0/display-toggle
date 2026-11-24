@@ -70,7 +70,7 @@
 
 static HINSTANCE g_hInst;
 static HWND g_hMainWnd;
-static HWND g_hStatus;
+
 static HWND g_hProfileList;
 static HWND g_hLayout;
 static HWND g_hTab;
@@ -88,7 +88,7 @@ static HWND g_hBtnClose;
 // top, the profile rail, and the details bar.
 static RECT g_panelRect = {};
 static RECT g_headerRect = {};
-static RECT g_statusRect = {};
+
 static RECT g_railRect = {};
 static RECT g_detailRect = {};
 // Profile-card row height (already DPI-scaled), fitted by WM_SIZE
@@ -116,7 +116,7 @@ static LONG g_cardGlyphMaxW = 0;
 static LONG g_cardGlyphMaxH = 0;
 static HICON g_hIconApp;
 static HICON g_hIconSm;
-static std::wstring g_statusText = L"Ready";
+
 static std::vector<DisplayInfo> g_currentDisplays;
 static std::vector<DisplayInfo> g_presentDisplays;
 static std::wstring g_selectedProfile;
@@ -153,7 +153,6 @@ static void ReapplyFonts() {
     if (g_hBtnMin) SendMessageW(g_hBtnMin, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnMax) SendMessageW(g_hBtnMax, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnClose) SendMessageW(g_hBtnClose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hStatus) SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
 
@@ -1563,14 +1562,19 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 // --- Status bar (original) ---
 
-static void SetStatus(const std::wstring& text) {
-    g_statusText = text;
-    InvalidateRect(g_hStatus, NULL, TRUE);
+// There is no status line. State is conveyed by the controls
+// themselves - Load enables only when a profile is selected,
+// and every action's result is visible in the list or on the
+// stage - so transient confirmations are not displayed
+// anywhere. Failures go through ReportError instead, so they
+// cannot be missed.
+static void SetStatus(const std::wstring&) {}
+
+static void ReportError(const std::wstring& text) {
+    MessageBoxW(g_hMainWnd, text.c_str(), L"Display Toggle",
+                MB_OK | MB_ICONERROR);
 }
 
-// The idle status: just the state. How many displays are
-// connected is already on the stage itself; repeating it in
-// the pill only crowded the bottom-right with text.
 static void SetIdleStatus() {
     SetStatus(L"Ready");
 }
@@ -1910,45 +1914,6 @@ static void ShowHeaderPopup(HWND hwnd) {
 }
 
 // --- Status bar window proc ---
-
-static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-
-        const auto& colors = ThemeGetColors();
-        // The status is a soft green-tinted pill at the toolbar's
-        // right end, with a green dot before the text - the form
-        // it has in the chosen design. (The window itself carries
-        // the pill's rounded region, set in WM_SIZE.)
-        COLORREF tint = BlendColor(RGB(46, 160, 90), colors.glass, 0.86f);
-        HBRUSH tintBrush = CreateSolidBrush(tint);
-        FillRect(hdc, &rc, tintBrush);
-        DeleteObject(tintBrush);
-
-        if (ID2D1RenderTarget* rt = D2DBegin(hdc, rc)) {
-            int dotD = Dpi(9);
-            RECT dot = { Dpi(11), (rc.bottom - dotD) / 2,
-                         Dpi(11) + dotD, (rc.bottom + dotD) / 2 };
-            D2DFillEllipse(rt, dot, RGB(46, 160, 90));
-            IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(12),
-                DWRITE_FONT_WEIGHT_NORMAL);
-            rc.left += Dpi(26);
-            D2DDrawText(rt, g_statusText, rc, fmt, colors.statusText,
-                        DWRITE_TEXT_ALIGNMENT_LEADING);
-            if (fmt) fmt->Release();
-            D2DEnd();
-        }
-
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
 
 // --- Layout visualization ---
 
@@ -2414,7 +2379,8 @@ static void DoOverwrite(HWND hwnd) {
             HistorySaveSnapshot(g_selectedProfile, HistoryAction::Overwrite, data);
         }
         int r = SaveProfile(g_selectedProfile);
-        SetStatus(r == 0 ? L"Saved: " + g_selectedProfile : L"Save failed");
+        if (r != 0) ReportError(L"Save failed");
+        else SetStatus(L"Saved: " + g_selectedProfile);
         if (r == 0) {
             SelectProfile(g_selectedProfile);
         }
@@ -2492,10 +2458,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hBtnEdit = CreateIconBtn(hwnd, L"Edit", IDC_BTN_EDIT, 0, 0, 65, 26);
 
         g_hDetailsList = CreateDetailsList(hwnd, IDC_DETAILS_LIST, 0, 0, 100, 100);
-
-        g_hStatus = CreateWindowExW(0, L"DisplayMenuStatus", L"Ready",
-            WS_CHILD | WS_VISIBLE, 0, 0, 100, 28, hwnd, (HMENU)IDC_STATUS_TEXT, g_hInst, NULL);
-        SetFont(g_hStatus);
 
         // Initialize present state and profile list
         RefreshPresent();
@@ -2701,9 +2663,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
         }
 
-        // === The toolbar pill along the bottom: [name field] ===
-        // [Save] [Load] [Edit] [status pill], floating on the
-        // ground with the panel's shadow and glass (WM_PAINT).
+        // === The toolbar pill along the bottom: the name ===
+        // field, then Save / Load / Edit ending at the pill's
+        // right end. No status slot: the buttons' own enabled
+        // states carry the state. Floating on the ground with
+        // the panel's shadow and glass (WM_PAINT).
         int pillX = PAD - Dpi(2);
         int pillRight = W - PAD + Dpi(2);
         g_panelRect = { pillX, pillY - Dpi(5), pillRight, pillY + pillH + Dpi(5) };
@@ -2712,20 +2676,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int btnW1 = Dpi(72);
         int btnW2 = Dpi(80);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
-        int statusW = Dpi(150);
-        int statusX = pillRight - Dpi(12) - statusW;
-        int buttonsX = statusX - Dpi(8) - buttonsW;
+        int buttonsX = pillRight - Dpi(12) - buttonsW;
         int fieldX = pillX + Dpi(12);
         int fieldW = buttonsX - btnGap - fieldX;
-        if (fieldW < Dpi(80)) {
-            // Narrow window: the status pill gives up width
-            // before the name field is squeezed.
-            statusW = Dpi(120);
-            statusX = pillRight - Dpi(12) - statusW;
-            buttonsX = statusX - Dpi(8) - buttonsW;
-            fieldW = buttonsX - btnGap - fieldX;
-            if (fieldW < Dpi(60)) fieldW = Dpi(60);
-        }
+        if (fieldW < Dpi(60)) fieldW = Dpi(60);
         MoveWindow(g_hEditProfileName, fieldX, btnRowY, fieldW, BTN_H, TRUE);
         SetRoundedRegion(g_hEditProfileName, fieldW, BTN_H, Dpi(10));
         MoveWindow(g_hBtnSave, buttonsX, btnRowY, btnW1, BTN_H, TRUE);
@@ -2734,7 +2688,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetRoundedRegion(g_hBtnSave, btnW1, BTN_H, Dpi(10));
         SetRoundedRegion(g_hBtnLoad, btnW1, BTN_H, Dpi(10));
         SetRoundedRegion(g_hBtnEdit, btnW2, BTN_H, Dpi(10));
-        g_statusRect = { statusX, btnRowY, statusX + statusW, btnRowY + BTN_H };
 
         UpdateCardHeights();
 
@@ -2753,12 +2706,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
         }
 
-        // Status pill, at the toolbar pill's right end.
-        MoveWindow(g_hStatus, g_statusRect.left, g_statusRect.top,
-                   g_statusRect.right - g_statusRect.left,
-                   g_statusRect.bottom - g_statusRect.top, TRUE);
-        SetRoundedRegion(g_hStatus, g_statusRect.right - g_statusRect.left,
-                         g_statusRect.bottom - g_statusRect.top, Dpi(17));
         return 0;
     }
     case WM_MEASUREITEM: {
@@ -3108,7 +3055,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, es);
             if (!hEditor) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hEditor, SW_SHOW);
@@ -3126,7 +3073,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             int r = LoadProfile(g_selectedProfile);
-            SetStatus(r == 0 ? L"Loaded (ignoring display name): " + g_selectedProfile : L"Load failed");
+            if (r != 0) ReportError(L"Load failed");
+            else SetStatus(L"Loaded (ignoring display name): " + g_selectedProfile);
             if (r == 0) {
                 RefreshPresent();
                 RefreshProfileList();
@@ -3146,7 +3094,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, &params);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -3172,7 +3120,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, &copyParams);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -3198,7 +3146,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, &renameParams);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -3222,7 +3170,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     RefreshProfileList();
                     SelectPresent();
                 } else {
-                    SetStatus(L"Delete failed");
+                    ReportError(L"Delete failed");
                 }
             }
             return 0;
@@ -3231,7 +3179,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_ADV_GENERATE:
             if (MessageBoxW(hwnd, L"Generate launchers?", L"Confirm", MB_YESNO) == IDYES) {
                 int r = GenerateLaunchers();
-                SetStatus(r == 0 ? L"Launchers generated" : L"Generation failed");
+                if (r != 0) ReportError(L"Generation failed");
+                else SetStatus(L"Launchers generated");
             }
             return 0;
         // --- Advanced: Open bin ---
@@ -3250,7 +3199,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, NULL);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -3387,16 +3336,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcHist.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wcHist.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcHist);
-
-    // Status bar class
-    WNDCLASSEXW wcStatus = {};
-    wcStatus.cbSize = sizeof(wcStatus);
-    wcStatus.lpfnWndProc = StatusProc;
-    wcStatus.hInstance = hInstance;
-    wcStatus.lpszClassName = L"DisplayMenuStatus";
-    wcStatus.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wcStatus.hbrBackground = ThemeGetStatusBgBrush();
-    RegisterClassExW(&wcStatus);
 
     // Layout visualization class
     WNDCLASSEXW wcLayout = {};
