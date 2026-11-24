@@ -1726,7 +1726,7 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     // its name beside it, the availability dot at the right end.
     int rowMidY = (rowRc.top + rowRc.bottom) / 2;
     RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
-                     rowRc.left + Dpi(7) + Dpi(70), rowMidY + Dpi(20) };
+                     rowRc.left + Dpi(7) + Dpi(52), rowMidY + Dpi(20) };
     DrawArrangementGlyph(rt, glyphRc, card.displays, card.available);
 
     int availCount = 0;
@@ -2624,9 +2624,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // a compact floating glass card on the left holding the
         // profiles, sized to its rows; the arrangement stage on
         // the right; and a floating glass toolbar pill along the
-        // bottom holding the name field, the buttons and the
-        // status pill.
-        const int RAIL_W = Dpi(208);
+        // bottom holding the name field and the buttons.
+        // The rail takes a share of the window, not a fixed
+        // slice: a fixed 208px at the default size left the
+        // stage cramped. 23% of the client width, floored so
+        // the cards stay readable, capped at the original 208.
+        int RAIL_W = (int)(W * 0.23f);
+        if (RAIL_W < Dpi(148)) RAIL_W = Dpi(148);
+        if (RAIL_W > Dpi(208)) RAIL_W = Dpi(208);
         const int HEADER_H = Dpi(46);
         int contentY = HEADER_H + Dpi(12);
         int contentBottom = H - Dpi(14);
