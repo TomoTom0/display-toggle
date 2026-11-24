@@ -1713,7 +1713,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
         mmi->ptMinTrackSize.x = Dpi(700);
-        mmi->ptMinTrackSize.y = Dpi(400);
+        // 480 = the default height: below it the stacked layout
+        // (layout pane + controls + details list + status bar)
+        // no longer fits and panes overflow past the status bar.
+        mmi->ptMinTrackSize.y = Dpi(480);
         return 0;
     }
     case WM_SIZE: {
@@ -1751,7 +1754,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
 
         int layoutY = PAD + LABEL_H + GAP;
-        int detailTextH = Dpi(96);
+        int detailTextH = Dpi(140);
         int controlsH = LABEL_H + GAP + BTN_H + GAP;
         int layoutH = contentBottom - layoutY - controlsH - detailTextH - PAD * 2;
         if (layoutH < Dpi(80)) layoutH = Dpi(80);
