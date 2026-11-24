@@ -58,6 +58,32 @@ static const ThemeColors DARK = {
     /* statusText */          RGB(180, 180, 180),
 };
 
+// Per-display tile palettes (see theme.h). Light: deep tones on a
+// white panel. Dark: the same hues lowered, with borders lifted
+// so the edges still read on a dark panel.
+static const TileColor LIGHT_TILES[6] = {
+    { RGB(47, 168, 79),   RGB(33, 128, 60) },    // green
+    { RGB(46, 107, 230),  RGB(33, 82, 184) },    // blue
+    { RGB(122, 90, 248),  RGB(95, 66, 214) },    // violet
+    { RGB(224, 122, 10),  RGB(190, 100, 4) },    // amber
+    { RGB(222, 75, 122),  RGB(192, 50, 96) },    // rose
+    { RGB(12, 166, 160),  RGB(8, 128, 124) },    // teal
+};
+static const TileColor DARK_TILES[6] = {
+    { RGB(38, 128, 64),   RGB(56, 168, 92) },
+    { RGB(52, 96, 178),   RGB(84, 132, 224) },
+    { RGB(106, 80, 200),  RGB(140, 112, 238) },
+    { RGB(178, 102, 10),  RGB(216, 140, 40) },
+    { RGB(172, 58, 96),   RGB(214, 92, 132) },
+    { RGB(10, 128, 122),  RGB(32, 168, 160) },
+};
+
+TileColor ThemeGetTileColor(int slot) {
+    int s = slot % 6;
+    if (s < 0) s += 6;
+    return (g_theme == AppTheme::Dark ? DARK_TILES : LIGHT_TILES)[s];
+}
+
 static void InvalidateBrushes() {
     if (s_bgBrush) { DeleteObject(s_bgBrush); s_bgBrush = NULL; }
     if (s_controlBgBrush) { DeleteObject(s_controlBgBrush); s_controlBgBrush = NULL; }

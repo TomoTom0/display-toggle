@@ -40,6 +40,17 @@ struct ThemeColors {
 // Get current theme colors
 const ThemeColors& ThemeGetColors();
 
+// Per-display tile colours, by display number (slot cycles every
+// six). Deep, slightly muted tones made for white text - the
+// modern calendar/widget register - rather than pale pastels:
+// each display keeps its own colour identity, and the pair is
+// fill + its deeper border/chip tone.
+struct TileColor {
+    COLORREF fill;
+    COLORREF border;
+};
+TileColor ThemeGetTileColor(int slot);
+
 // Get themed background brush (cached, do not DeleteObject)
 HBRUSH ThemeGetBgBrush();
 HBRUSH ThemeGetControlBgBrush();
