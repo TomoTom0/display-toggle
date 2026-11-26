@@ -89,6 +89,7 @@ static HWND g_hBtnFab;
 // painted (or shadowed) in WM_PAINT: the header bar across the
 // top, the profile rail, and the details bar.
 static RECT g_panelRect = {};
+static RECT g_fieldRect = {};
 static RECT g_headerRect = {};
 
 static RECT g_railRect = {};
@@ -201,6 +202,32 @@ static COLORREF BlendColor(COLORREF a, COLORREF b, double t) {
     return RGB((int)(GetRValue(a) * (1 - t) + GetRValue(b) * t),
                (int)(GetGValue(a) * (1 - t) + GetGValue(b) * t),
                (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t));
+}
+
+// The name field's ground: the toolbar panel is frosted glass
+// (a gradient of the theme glass tinted toward the stage
+// colours), so a flat control-white field inside it read as a
+// second, foreign rectangle. The field instead sits in the
+// glass: the glass tinted further toward the stage's mid tone,
+// deep enough against the panel's gradient to read as an inset.
+// One cached brush, recreated when the colour changes (theme
+// switches change it).
+static COLORREF FieldColor() {
+    const auto& colors = ThemeGetColors();
+    COLORREF stageMid = BlendColor(colors.stageTop, colors.stageBottom, 0.5);
+    return BlendColor(colors.glass, stageMid, 0.42);
+}
+
+static HBRUSH FieldBrush() {
+    static HBRUSH br = NULL;
+    static COLORREF brColor = (COLORREF)-1;
+    COLORREF want = FieldColor();
+    if (!br || brColor != want) {
+        if (br) DeleteObject(br);
+        br = CreateSolidBrush(want);
+        brColor = want;
+    }
+    return br;
 }
 
 // --- Direct2D / DirectWrite rendering foundation ---
@@ -1814,6 +1841,46 @@ static void FillRailGlass(ID2D1RenderTarget* rt, const RECT& rc, int spanH) {
     stops->Release();
 }
 
+// The bottom toolbar's glass: the same recipe as the rail's -
+// the theme glass tinted toward the stage colours in a vertical
+// gradient - so the bar reads as the same frosted material
+// floating on the ground, not a flat slab of the glass colour.
+// The gradient spans the panel's own height and the fill is the
+// panel's rounded shape itself (radius Dpi(16), as the rail).
+static void FillPanelGlass(ID2D1RenderTarget* rt, const RECT& rc) {
+    const auto& colors = ThemeGetColors();
+    COLORREF top = BlendColor(colors.glass, colors.stageTop, 0.28);
+    COLORREF bottom = BlendColor(colors.glass, colors.stageBottom, 0.28);
+    D2D1_GRADIENT_STOP gs[2] = {
+        { 0.0f, D2DColor(top) },
+        { 1.0f, D2DColor(bottom) },
+    };
+    ID2D1GradientStopCollection* stops = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops) {
+        D2DFillRounded(rt, rc, (float)Dpi(16), colors.glass);
+        return;
+    }
+    ID2D1LinearGradientBrush* br = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props =
+        D2D1::LinearGradientBrushProperties(
+            D2D1::Point2F(0.0f, (float)rc.top),
+            D2D1::Point2F(0.0f, (float)rc.bottom));
+    if (FAILED(rt->CreateLinearGradientBrush(props, stops, &br)) || !br) {
+        stops->Release();
+        D2DFillRounded(rt, rc, (float)Dpi(16), colors.glass);
+        return;
+    }
+    ID2D1PathGeometry* geo = RoundedRectGeometry(rc, (float)Dpi(16));
+    if (geo) {
+        rt->FillGeometry(geo, br);
+        geo->Release();
+    } else {
+        D2DFillRounded(rt, rc, (float)Dpi(16), top);
+    }
+    br->Release();
+    stops->Release();
+}
+
 // Draws one profile card (owner-drawn listbox item): the profile's
 // arrangement as a miniature, its name beneath, and a status dot
 // (green: everything available; amber: some displays missing).
@@ -2721,6 +2788,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
+        if ((HWND)lParam == g_hEditProfileName) {
+            // The name field sits in the toolbar's frosted
+            // glass, not on control white (see FieldColor).
+            SetBkColor(hdc, FieldColor());
+            SetTextColor(hdc, colors.text);
+            return (LRESULT)FieldBrush();
+        }
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
         return (LRESULT)ThemeGetControlBgBrush();
@@ -2744,6 +2818,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, ThemeGetBgBrush());
         return 1;
+    }
+    case WM_LBUTTONDOWN: {
+        // The name field's surface is taller than the edit
+        // window centred in it (see WM_SIZE): a click on the
+        // surface's top or bottom band lands here, not on the
+        // edit - hand it the focus, as a click inside the
+        // field should.
+        POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+        if (g_hEditProfileName && PtInRect(&g_fieldRect, pt)) {
+            SetFocus(g_hEditProfileName);
+            return 0;
+        }
+        break;
     }
     case WM_NCCALCSIZE: {
         // Borderless: the client area takes the caption's place.
@@ -2873,11 +2960,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
         // The FAB floats at the layout pane's bottom-right
         // corner - the layout editor lives on the layout, not
-        // inside a menu.
+        // inside a menu. Its right edge sits on the window's
+        // right line (W - PAD, the same line the toolbar's
+        // right end and the header's close button use), and
+        // its bottom edge on the stage's bottom line, one
+        // Dpi(12) gap above the toolbar - the pane's own
+        // inset no longer pushes it off both lines.
         {
             int fabSize = Dpi(48);
-            MoveWindow(g_hBtnFab, rightX + rightW - fabSize - Dpi(14),
-                       contentY + layoutH - fabSize - Dpi(14),
+            MoveWindow(g_hBtnFab, rightX + rightW - fabSize,
+                       contentY + layoutH - fabSize,
                        fabSize, fabSize, TRUE);
             SetRoundedRegion(g_hBtnFab, fabSize, fabSize, Dpi(24));
             BringWindowToTop(g_hBtnFab);
@@ -2888,9 +2980,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // right end. No status slot: the buttons' own enabled
         // states carry the state. Floating on the ground with
         // the panel's shadow and glass (WM_PAINT).
-        int pillX = PAD - Dpi(2);
-        int pillRight = W - PAD + Dpi(2);
-        g_panelRect = { pillX, pillY - Dpi(5), pillRight, pillY + pillH + Dpi(5) };
+        // The pill shares the window's margin lines exactly:
+        // its left edge on PAD (the rail's left line), its
+        // right edge on W - PAD (the header controls' right
+        // line), its bottom on contentBottom (a PAD margin
+        // below it, like the margins on the other sides) -
+        // no extra overhang widening it past those lines or
+        // thinning the margin under it.
+        int pillX = PAD;
+        int pillRight = W - PAD;
+        g_panelRect = { pillX, pillY, pillRight, pillY + pillH };
         int btnRowY = pillY + (pillH - BTN_H) / 2;
         int btnGap = Dpi(6);
         int btnW1 = Dpi(72);
@@ -2900,8 +2999,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int fieldX = pillX + Dpi(12);
         int fieldW = buttonsX - btnGap - fieldX;
         if (fieldW < Dpi(60)) fieldW = Dpi(60);
-        MoveWindow(g_hEditProfileName, fieldX, btnRowY, fieldW, BTN_H, TRUE);
-        SetRoundedRegion(g_hEditProfileName, fieldW, BTN_H, Dpi(10));
+        g_fieldRect = { fieldX, btnRowY, fieldX + fieldW, btnRowY + BTN_H };
+        // The edit window itself is shorter than the field
+        // and centred in it. A single-line EDIT draws its
+        // text at a fixed offset from the window's top (and
+        // ignores EM_SETRECT), so in a full-height window
+        // the text rides high in the field - measured ~7px
+        // above the row's centre at 125% DPI, while the
+        // buttons' labels sit on the centre. The centred
+        // shorter window puts the text on the centre line
+        // too. The field's surface is painted by the parent
+        // (WM_PAINT) in the same FieldColor the edit paints
+        // its own background with, so the seam between the
+        // window and the surface around it does not show.
+        {
+            int editH = BTN_H - Dpi(10);
+            MoveWindow(g_hEditProfileName, fieldX, btnRowY + Dpi(5),
+                       fieldW, editH, TRUE);
+            SetRoundedRegion(g_hEditProfileName, fieldW, editH, Dpi(8));
+        }
         MoveWindow(g_hBtnSave, buttonsX, btnRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, btnRowY, btnW1, BTN_H, TRUE);
         MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, btnRowY, btnW2, BTN_H, TRUE);
@@ -3001,17 +3117,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 D2DShadow(rt, g_detailRect, (float)Dpi(12));
             if (g_panelRect.right > g_panelRect.left) {
                 D2DShadow(rt, g_panelRect, (float)Dpi(16));
-                D2DFillRounded(rt, g_panelRect, (float)Dpi(16), colors.glass);
+                FillPanelGlass(rt, g_panelRect);
                 D2DStrokeRounded(rt, g_panelRect, (float)Dpi(16),
-                    BlendColor(colors.controlBorder, colors.glass, 0.5), 1.0f);
+                    BlendColor(colors.controlBorder, colors.glass, 0.45), 1.0f);
             }
-            if (g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
-                RECT erc;
-                GetWindowRect(g_hEditProfileName, &erc);
-                MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
-                InflateRect(&erc, Dpi(2), Dpi(2));
-                D2DStrokeRounded(rt, erc, (float)Dpi(12),
-                    g_nameEditFocused ? colors.accent : colors.controlBorder,
+            if (g_fieldRect.right > g_fieldRect.left &&
+                g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
+                // The field's surface (the edit window centred
+                // in it is shorter; see WM_SIZE) and its one
+                // border, hugging the surface's rounded shape:
+                // the ring sits Dpi(1) outside the Dpi(10)
+                // surface at radius Dpi(11) - not a second
+                // rectangle floating around a white box.
+                D2DFillRounded(rt, g_fieldRect, (float)Dpi(10), FieldColor());
+                RECT erc = g_fieldRect;
+                InflateRect(&erc, Dpi(1), Dpi(1));
+                D2DStrokeRounded(rt, erc, (float)Dpi(11),
+                    g_nameEditFocused ? colors.accent
+                        : BlendColor(colors.controlBorder, colors.glass, 0.45),
                     1.0f);
             }
             D2DEnd();
@@ -3161,9 +3284,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDC_EDIT_PROFILE_NAME: {
             if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS) {
                 g_nameEditFocused = (HIWORD(wParam) == EN_SETFOCUS);
-                RECT erc;
-                GetWindowRect(g_hEditProfileName, &erc);
-                MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
+                RECT erc = g_fieldRect;
                 InflateRect(&erc, Dpi(3), Dpi(3));
                 InvalidateRect(hwnd, &erc, TRUE);
             }
