@@ -93,6 +93,9 @@ static RECT g_headerRect = {};
 
 static RECT g_railRect = {};
 static RECT g_detailRect = {};
+// The profile list's original window proc, replaced by
+// ProfileListProc so the rail surface paints as glass.
+static WNDPROC g_profileListOldProc = nullptr;
 // Profile-card row height (already DPI-scaled), fitted by WM_SIZE
 // so the cards fill the left column like the design sample's do.
 static int g_cardItemHeight = 66;
@@ -1699,6 +1702,118 @@ static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
     }
 }
 
+// A rounded-rectangle path geometry, for clipping fills to a
+// floating surface's shape.
+static ID2D1PathGeometry* RoundedRectGeometry(const RECT& rc, float radius) {
+    if (!g_d2dFactory) return nullptr;
+    ID2D1PathGeometry* geo = nullptr;
+    if (FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo)
+        return nullptr;
+    ID2D1GeometrySink* sink = nullptr;
+    if (FAILED(geo->Open(&sink)) || !sink) {
+        geo->Release();
+        return nullptr;
+    }
+    float l = (float)rc.left, t = (float)rc.top;
+    float r = (float)rc.right, b = (float)rc.bottom;
+    auto arc = [&](float x, float y) {
+        D2D1_ARC_SEGMENT seg = D2D1::ArcSegment(
+            D2D1::Point2F(x, y), D2D1::SizeF(radius, radius), 0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL);
+        sink->AddArc(seg);
+    };
+    sink->BeginFigure(D2D1::Point2F(l + radius, t),
+                      D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(r - radius, t));
+    arc(r, t + radius);
+    sink->AddLine(D2D1::Point2F(r, b - radius));
+    arc(r - radius, b);
+    sink->AddLine(D2D1::Point2F(l + radius, b));
+    arc(l, b - radius);
+    sink->AddLine(D2D1::Point2F(l, t + radius));
+    arc(l + radius, t);
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink->Close();
+    sink->Release();
+    return geo;
+}
+
+// The rail's glass: not a flat fill. A vertical gradient that
+// tints the theme glass toward the stage colours, so the surface
+// reads as frosted glass over the gradient ground instead of a
+// slab of flat white. spanH is the full height of the surface
+// (the list's client height): every painter of the surface - the
+// row painter here, the background erase in ProfileListProc -
+// uses the same span, so the gradient runs continuously across
+// rows and any background the rows do not cover. The fill is
+// clipped to the surface's rounded shape (the list's client rect
+// at radius Dpi(16)): the window region alone did not keep the
+// corners clean - the rendered frame still showed square glass
+// corners - so the painters themselves stay inside the arc and
+// leave the corner squares to the stage beneath.
+static void FillRailGlass(ID2D1RenderTarget* rt, const RECT& rc, int spanH) {
+    const auto& colors = ThemeGetColors();
+    COLORREF top = BlendColor(colors.glass, colors.stageTop, 0.28);
+    COLORREF bottom = BlendColor(colors.glass, colors.stageBottom, 0.28);
+    if (spanH <= 0) spanH = 1;
+    D2D1_GRADIENT_STOP gs[2] = {
+        { 0.0f, D2DColor(top) },
+        { 1.0f, D2DColor(bottom) },
+    };
+    ID2D1GradientStopCollection* stops = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops) {
+        D2DFillRectC(rt, rc, colors.glass);
+        return;
+    }
+    ID2D1LinearGradientBrush* br = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props =
+        D2D1::LinearGradientBrushProperties(
+            D2D1::Point2F(0.0f, 0.0f),
+            D2D1::Point2F(0.0f, (float)spanH));
+    if (FAILED(rt->CreateLinearGradientBrush(props, stops, &br)) || !br) {
+        stops->Release();
+        D2DFillRectC(rt, rc, colors.glass);
+        return;
+    }
+    // Fill rc, clipped to the rounded surface shape: intersect
+    // the surface's rounded rect (the whole list client, whose
+    // size is the render target's) with rc and fill the result.
+    RECT surfRc = { 0, 0, 0, spanH };
+    D2D1_SIZE_F rtSize = rt->GetSize();
+    surfRc.right = (LONG)(rtSize.width + 0.5f);
+    ID2D1PathGeometry* surf = RoundedRectGeometry(surfRc, (float)Dpi(16));
+    ID2D1RectangleGeometry* rectGeo = nullptr;
+    if (surf && g_d2dFactory &&
+        SUCCEEDED(g_d2dFactory->CreateRectangleGeometry(D2DRect(rc), &rectGeo)) &&
+        rectGeo) {
+        ID2D1PathGeometry* inter = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&inter)) && inter &&
+            SUCCEEDED(inter->Open(&sink)) && sink) {
+            D2D1_MATRIX_3X2_F identity = D2D1::IdentityMatrix();
+            HRESULT hr = surf->CombineWithGeometry(
+                rectGeo, D2D1_COMBINE_MODE_INTERSECT, &identity, sink);
+            sink->Close();
+            sink->Release();
+            if (SUCCEEDED(hr)) {
+                rt->FillGeometry(inter, br);
+            } else {
+                rt->FillRectangle(D2DRect(rc), br);
+            }
+            inter->Release();
+        } else {
+            if (inter) inter->Release();
+            rt->FillRectangle(D2DRect(rc), br);
+        }
+        rectGeo->Release();
+    } else {
+        rt->FillRectangle(D2DRect(rc), br);
+    }
+    if (surf) surf->Release();
+    br->Release();
+    stops->Release();
+}
+
 // Draws one profile card (owner-drawn listbox item): the profile's
 // arrangement as a miniature, its name beneath, and a status dot
 // (green: everything available; amber: some displays missing).
@@ -1709,9 +1824,10 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     GetClientRect(dis->hwndItem, &listRc);
     ID2D1RenderTarget* rt = D2DBegin(dis->hDC, listRc);
     if (!rt) return;
-    // The rail is one glass surface: rows paint on glass, and the
-    // selected row is a tinted rounded highlight over it.
-    D2DFillRectC(rt, rc, colors.glass);
+    // The rail is one glass surface: rows paint on the frosted
+    // glass, and the selected row is a tinted rounded highlight
+    // over it.
+    FillRailGlass(rt, rc, listRc.bottom);
     int idx = (int)dis->itemID;
     if (idx < 0 || idx >= (int)g_profileCards.size()) {
         D2DEnd();
@@ -1733,7 +1849,7 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     // its name beside it, the availability dot at the right end.
     int rowMidY = (rowRc.top + rowRc.bottom) / 2;
     RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
-                     rowRc.left + Dpi(7) + Dpi(52), rowMidY + Dpi(20) };
+                     rowRc.left + Dpi(7) + Dpi(48), rowMidY + Dpi(20) };
     DrawArrangementGlyph(rt, glyphRc, card.displays, card.available);
 
     int availCount = 0;
@@ -1743,8 +1859,12 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
 
     IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(13),
         selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
-    RECT nameRc = { glyphRc.right + Dpi(8), rowRc.top,
-                    rowRc.right - Dpi(10), rowRc.bottom };
+    // The name shares the miniature's vertical box, nudged up a
+    // touch: DirectWrite centres the line box, and the ink sits
+    // below the line box's centre, so an unnudged name reads low
+    // next to the miniature.
+    RECT nameRc = { glyphRc.right + Dpi(8), rowMidY - Dpi(20) - Dpi(2),
+                    rowRc.right - Dpi(10), rowMidY + Dpi(20) - Dpi(2) };
     // Availability is read off the name itself: a profile whose
     // displays are not all connected is dimmed, not flagged by
     // a lone dot at the row's end that explains nothing. The
@@ -1755,6 +1875,46 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
                 DWRITE_TEXT_ALIGNMENT_LEADING);
     if (nameFmt) nameFmt->Release();
     D2DEnd();
+}
+
+// The profile list's own window proc. The stock listbox erases
+// its background with the flat brush the parent hands it in
+// WM_CTLCOLORLISTBOX - a solid slab, and a mismatched band
+// wherever the rows do not cover the client area. The subclass
+// erases with the same frosted gradient the rows paint, and after
+// each paint strokes the surface's rounded outline: the parent
+// can only lay the rail's shadow, because the list window itself
+// is the surface.
+static LRESULT CALLBACK ProfileListProc(HWND hwnd, UINT msg,
+                                        WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) {
+        HDC hdc = (HDC)wParam;
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
+            FillRailGlass(rt, crc, crc.bottom);
+            D2DEnd();
+        } else {
+            FillRect(hdc, &crc, ThemeGetGlassBrush());
+        }
+        return 1;
+    }
+    LRESULT r = CallWindowProcW(g_profileListOldProc, hwnd, msg,
+                                wParam, lParam);
+    if (msg == WM_PAINT) {
+        HDC hdc = GetDC(hwnd);
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
+            const auto& colors = ThemeGetColors();
+            D2DStrokeRounded(rt, crc, (float)Dpi(16),
+                BlendColor(colors.controlBorder, colors.glass, 0.45),
+                1.0f);
+            D2DEnd();
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+    return r;
 }
 
 static void RefreshProfileList() {
@@ -1808,6 +1968,17 @@ static void RefreshProfileList() {
         }
         if (maxX - minX > g_cardGlyphMaxW) g_cardGlyphMaxW = maxX - minX;
         if (maxY - minY > g_cardGlyphMaxH) g_cardGlyphMaxH = maxY - minY;
+    }
+
+    // The rail is sized to its rows in WM_SIZE; when the row
+    // count has just changed (a profile saved or deleted), re-run
+    // the layout so the card grows or shrinks with its content
+    // instead of leaving a one-row window scrolling.
+    if (g_hMainWnd) {
+        RECT rc;
+        GetClientRect(g_hMainWnd, &rc);
+        SendMessageW(g_hMainWnd, WM_SIZE, SIZE_RESTORED,
+                     MAKELPARAM(rc.right, rc.bottom));
     }
 
     // Re-select current item
@@ -2447,6 +2618,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
             0, 0, 100, 100, hwnd, (HMENU)(intptr_t)IDC_LIST_PROFILES, g_hInst, NULL);
         SetFont(g_hProfileList);
+        g_profileListOldProc = (WNDPROC)SetWindowLongPtrW(
+            g_hProfileList, GWLP_WNDPROC, (LONG_PTR)ProfileListProc);
 
         // Tab switch for small windows (layout / details take turns
         // in the same area); created before the two panes so they
@@ -2678,12 +2851,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         UpdateCardHeights();
         int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
         if (count <= 0) count = 1;
-        int listH = count * g_cardItemHeight + Dpi(14);
+        // The card fits its rows exactly. Any slack below the last
+        // row would show as an extra band of surface under the
+        // bottom card, breaking the padding rhythm - the rows
+        // already carry their own insets, Dpi(3) top and bottom.
+        int listH = count * g_cardItemHeight;
         int listMax = pillY - Dpi(14) - railTop;
         if (listH > listMax) listH = listMax;
-        if (listH < Dpi(60)) listH = Dpi(60);
+        if (listH < Dpi(28)) listH = Dpi(28);
         MoveWindow(g_hProfileList, PAD, railTop, RAIL_W, listH, TRUE);
-        SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(14));
+        SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(16));
         g_railRect = { PAD, railTop, PAD + RAIL_W, railTop + listH };
 
         // === Stage: the arrangement, above the toolbar pill. ===
@@ -2819,7 +2996,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (titleFmt) titleFmt->Release();
             }
             if (g_railRect.right > g_railRect.left)
-                D2DShadow(rt, g_railRect, (float)Dpi(14));
+                D2DShadow(rt, g_railRect, (float)Dpi(16));
             if (g_detailRect.right > g_detailRect.left)
                 D2DShadow(rt, g_detailRect, (float)Dpi(12));
             if (g_panelRect.right > g_panelRect.left) {
