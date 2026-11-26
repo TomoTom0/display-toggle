@@ -1,4 +1,8 @@
 #include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include <commctrl.h>
 #include <string>
 #include <vector>
@@ -31,6 +35,12 @@
 #define IDC_BTN_LOAD          1012
 #define IDC_BTN_EDIT          1013
 #define IDC_BTN_REFRESH       1014
+#define IDC_BTN_ADV           1015
+#define IDC_TITLE             1016
+#define IDC_BTN_MIN           1017
+#define IDC_BTN_MAX           1018
+#define IDC_BTN_CLOSE         1019
+#define IDC_BTN_FAB           1020
 
 // Menu IDs
 #define IDM_EDIT_OVERWRITE    2011
@@ -61,25 +71,54 @@
 
 static HINSTANCE g_hInst;
 static HWND g_hMainWnd;
-static HWND g_hStatus;
+
 static HWND g_hProfileList;
 static HWND g_hLayout;
 static HWND g_hTab;
 static HWND g_hDetailsList;
-static HMENU g_hMenuBar;
 static HWND g_hEditProfileName;
 static HWND g_hBtnSave;
 static HWND g_hBtnLoad;
 static HWND g_hBtnEdit;
-static HWND g_hBtnRefresh;
-static HWND g_hLblProfiles;
-static HWND g_hLblLayout;
-static HWND g_hLblDetails;
+static HWND g_hBtnAdv;
+static HWND g_hBtnMin;
+static HWND g_hBtnMax;
+static HWND g_hBtnClose;
+static HWND g_hBtnFab;
+// The glass surfaces of the canvas design, set by WM_SIZE and
+// painted (or shadowed) in WM_PAINT: the header bar across the
+// top, the profile rail, and the details bar.
+static RECT g_panelRect = {};
+static RECT g_headerRect = {};
+
+static RECT g_railRect = {};
+static RECT g_detailRect = {};
+// Profile-card row height (already DPI-scaled), fitted by WM_SIZE
+// so the cards fill the left column like the design sample's do.
+static int g_cardItemHeight = 66;
 static HFONT g_hFont;
 static HFONT g_hFontBold;
+static bool g_nameEditFocused = false;
+
+// One profile-list entry as drawn data: the profile's own saved
+// arrangement (for the card's miniature diagram) and, per display,
+// whether it is available in the current setup. The list shows the
+// arrangement itself instead of spelling the counts out in text.
+struct ProfileCardData {
+    std::wstring name;
+    bool isPresent = false;
+    std::vector<DisplayInfo> displays;
+    std::vector<char> available;
+};
+static std::vector<ProfileCardData> g_profileCards;
+// The largest arrangement extent across all cards: card thumbnails
+// share one scale (set in RefreshProfileList), so a single-display
+// profile does not balloon to fill its card.
+static LONG g_cardGlyphMaxW = 0;
+static LONG g_cardGlyphMaxH = 0;
 static HICON g_hIconApp;
 static HICON g_hIconSm;
-static std::wstring g_statusText = L"Ready";
+
 static std::vector<DisplayInfo> g_currentDisplays;
 static std::vector<DisplayInfo> g_presentDisplays;
 static std::wstring g_selectedProfile;
@@ -112,11 +151,11 @@ static void ReapplyFonts() {
     if (g_hBtnSave) SendMessageW(g_hBtnSave, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnLoad) SendMessageW(g_hBtnLoad, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnEdit) SendMessageW(g_hBtnEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hBtnRefresh) SendMessageW(g_hBtnRefresh, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hLblProfiles) SendMessageW(g_hLblProfiles, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
-    if (g_hLblLayout) SendMessageW(g_hLblLayout, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
-    if (g_hLblDetails) SendMessageW(g_hLblDetails, WM_SETFONT, (WPARAM)g_hFontBold, TRUE);
-    if (g_hStatus) SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnAdv) SendMessageW(g_hBtnAdv, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnMin) SendMessageW(g_hBtnMin, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnMax) SendMessageW(g_hBtnMax, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnClose) SendMessageW(g_hBtnClose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    if (g_hBtnFab) SendMessageW(g_hBtnFab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
 
@@ -128,6 +167,419 @@ static HWND CreateBtn(HWND parent, const wchar_t* text, int id, int x, int y, in
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(btn);
     return btn;
+}
+
+// Owner-drawn flat button used by the main window: a rounded
+// surface with an icon glyph and a label, no classic bevel. The
+// glyph is chosen by control id in ButtonGlyph().
+static HWND CreateIconBtn(HWND parent, const wchar_t* text, int id, int x, int y, int w, int h) {
+    HWND btn = CreateWindowExW(0, L"BUTTON", text,
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
+    SetFont(btn);
+    return btn;
+}
+
+static const wchar_t* ButtonGlyph(int id) {
+    switch (id) {
+    case IDC_BTN_SAVE:    return L"\uE74E";  // Save
+    case IDC_BTN_LOAD:    return L"\uE8E5";  // Open file
+    case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
+    case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
+    case IDC_BTN_ADV:     return L"\uE713";  // Setting
+    case IDC_BTN_MIN:     return L"\uE921";  // ChromeMinimize
+    case IDC_BTN_MAX:     return L"\uE922";  // ChromeMaximize
+    case IDC_BTN_CLOSE:   return L"\uE8BB";  // ChromeClose
+    default:              return nullptr;
+    }
+}
+
+static COLORREF BlendColor(COLORREF a, COLORREF b, double t) {
+    return RGB((int)(GetRValue(a) * (1 - t) + GetRValue(b) * t),
+               (int)(GetGValue(a) * (1 - t) + GetGValue(b) * t),
+               (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t));
+}
+
+// --- Direct2D / DirectWrite rendering foundation ---
+// The main window's own surfaces (the panel, the profile cards,
+// the layout tiles, the owner-drawn buttons, the header title,
+// the status line) render through Direct2D and DirectWrite
+// rather than GDI: geometry is anti-aliased, shadows are
+// alpha-blended layers, and text is DirectWrite's, in Segoe UI
+// Variable. The standard controls (details list, tab control,
+// dialogs, the editor's own frame) keep their native rendering.
+// Coordinates are physical pixels throughout the app's layout,
+// so the render target is held at 96 DPI: one unit is one pixel.
+
+static ID2D1Factory* g_d2dFactory = nullptr;
+static IDWriteFactory* g_dwFactory = nullptr;
+static ID2D1DCRenderTarget* g_dcRT = nullptr;
+static IDWriteInlineObject* g_ellipsisSign = nullptr;
+
+static bool D2DEnsure() {
+    if (g_dcRT) return true;
+    if (!g_d2dFactory &&
+        FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2dFactory)))
+        return false;
+    if (!g_dwFactory &&
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+               __uuidof(IDWriteFactory),
+               reinterpret_cast<IUnknown**>(&g_dwFactory))))
+        return false;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
+    if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_dcRT)))
+        return false;
+    return true;
+}
+
+// Binds the shared DC render target to hdc and begins a drawing
+// batch. bindRect must be anchored at (0,0) and cover the area
+// being drawn; drawing coordinates are the DC's own. Returns
+// nullptr when Direct2D is unavailable - callers then skip their
+// custom painting (the surfaces are decorative, never fatal).
+static ID2D1RenderTarget* D2DBegin(HDC hdc, const RECT& bindRect) {
+    if (!D2DEnsure()) return nullptr;
+    if (FAILED(g_dcRT->BindDC(hdc, &bindRect))) return nullptr;
+    g_dcRT->BeginDraw();
+    g_dcRT->SetTransform(D2D1::Matrix3x2F::Identity());
+    return g_dcRT;
+}
+
+static void D2DEnd() {
+    if (g_dcRT) g_dcRT->EndDraw();
+}
+
+static inline D2D1_RECT_F D2DRect(const RECT& rc) {
+    return D2D1::RectF((float)rc.left, (float)rc.top,
+                       (float)rc.right, (float)rc.bottom);
+}
+
+static inline D2D1_COLOR_F D2DColor(COLORREF c, float alpha = 1.0f) {
+    return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f,
+                        GetBValue(c) / 255.0f, alpha);
+}
+
+static ID2D1SolidColorBrush* D2DBrush(ID2D1RenderTarget* rt, COLORREF c,
+                                      float a = 1.0f) {
+    ID2D1SolidColorBrush* br = nullptr;
+    rt->CreateSolidColorBrush(D2DColor(c, a), &br);
+    return br;
+}
+
+static void D2DFillRounded(ID2D1RenderTarget* rt, const RECT& rc, float radius,
+                           COLORREF c, float a = 1.0f) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->FillRoundedRectangle(D2D1::RoundedRect(D2DRect(rc), radius, radius), br);
+    br->Release();
+}
+
+static void D2DStrokeRounded(ID2D1RenderTarget* rt, const RECT& rc, float radius,
+                             COLORREF c, float width, float a = 1.0f,
+                             ID2D1StrokeStyle* style = nullptr) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2DRect(rc), radius, radius),
+                             br, width, style);
+    br->Release();
+}
+
+static void D2DFillRectC(ID2D1RenderTarget* rt, const RECT& rc, COLORREF c,
+                         float a = 1.0f) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->FillRectangle(D2DRect(rc), br);
+    br->Release();
+}
+
+static void D2DFillEllipse(ID2D1RenderTarget* rt, const RECT& rc, COLORREF c,
+                           float a = 1.0f) {
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    D2D1_ELLIPSE el = D2D1::Ellipse(
+        D2D1::Point2F((rc.left + rc.right) / 2.0f, (rc.top + rc.bottom) / 2.0f),
+        (rc.right - rc.left) / 2.0f, (rc.bottom - rc.top) / 2.0f);
+    rt->FillEllipse(el, br);
+    br->Release();
+}
+
+// A soft shadow: alpha-black silhouettes at growing offsets.
+// Over any ground colour the layers accumulate into a blurred
+// falloff - the thing GDI's hard-edged shade steps could not do.
+static void D2DShadow(ID2D1RenderTarget* rt, const RECT& rc, float radius) {
+    for (int i = 6; i >= 1; i--) {
+        RECT sr = rc;
+        OffsetRect(&sr, 0, Dpi(i));
+        D2DFillRounded(rt, sr, radius, RGB(0, 0, 0), 0.028f);
+    }
+}
+
+// A vertical two-stop gradient inside a rounded rectangle - the
+// screen surface of a tile in the canvas design.
+static void D2DFillGradientRounded(ID2D1RenderTarget* rt, const RECT& rc,
+                                   float radius, COLORREF top, COLORREF bottom) {
+    ID2D1GradientStopCollection* stops = nullptr;
+    D2D1_GRADIENT_STOP gs[2] = {
+        { 0.0f, D2DColor(top) },
+        { 1.0f, D2DColor(bottom) },
+    };
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops)
+        return;
+    ID2D1LinearGradientBrush* br = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F((float)rc.left, (float)rc.top),
+        D2D1::Point2F((float)rc.right, (float)rc.bottom));
+    if (SUCCEEDED(rt->CreateLinearGradientBrush(props, stops, &br)) && br) {
+        rt->FillRoundedRectangle(
+            D2D1::RoundedRect(D2DRect(rc), radius, radius), br);
+        br->Release();
+    }
+    stops->Release();
+}
+
+// A soft radial glow: a colour cloud that fades to nothing.
+// The aurora ground of the chosen design is painterly - clouds
+// of colour over a ramp - not a flat two-stop gradient.
+static void D2DGlow(ID2D1RenderTarget* rt, float cx, float cy, float r,
+                    COLORREF c, float peak) {
+    D2D1_COLOR_F c0 = D2DColor(c);
+    c0.a = peak;
+    D2D1_COLOR_F c1 = D2DColor(c);
+    c1.a = 0.0f;
+    D2D1_GRADIENT_STOP gs[2] = { { 0.0f, c0 }, { 1.0f, c1 } };
+    ID2D1GradientStopCollection* stops = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(gs, 2, &stops)) || !stops)
+        return;
+    ID2D1RadialGradientBrush* br = nullptr;
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props =
+        D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), r, r);
+    if (SUCCEEDED(rt->CreateRadialGradientBrush(props, stops, &br)) && br) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br);
+        br->Release();
+    }
+    stops->Release();
+}
+
+// The stage: the canvas design's window ground - a diagonal
+// ramp through violet and pink with soft colour clouds over it.
+// The caller passes its own offset within the main window and
+// the main window's size, so the main window and the layout pane
+// (a child) paint one continuous ground with no seam at the
+// pane's edge.
+static void D2DFillStage(ID2D1RenderTarget* rt, const RECT& rc,
+                         int originX, int originY, int fullW, int fullH) {
+    const auto& colors = ThemeGetColors();
+    COLORREF mid1 = BlendColor(colors.stageTop, RGB(169, 152, 226), 0.55f);
+    COLORREF mid2 = BlendColor(RGB(241, 181, 208), colors.stageBottom, 0.45f);
+    ID2D1GradientStopCollection* stops = nullptr;
+    D2D1_GRADIENT_STOP gs[4] = {
+        { 0.0f, D2DColor(colors.stageTop) },
+        { 0.38f, D2DColor(mid1) },
+        { 0.72f, D2DColor(mid2) },
+        { 1.0f, D2DColor(colors.stageBottom) },
+    };
+    if (FAILED(rt->CreateGradientStopCollection(gs, 4, &stops)) || !stops)
+        return;
+    ID2D1LinearGradientBrush* br = nullptr;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F((float)-originX, (float)-originY),
+        D2D1::Point2F((float)(fullW - originX), (float)(fullH - originY)));
+    if (SUCCEEDED(rt->CreateLinearGradientBrush(props, stops, &br)) && br) {
+        rt->FillRectangle(D2DRect(rc), br);
+        br->Release();
+    }
+    stops->Release();
+    // Colour clouds, positioned in full-window coordinates.
+    float glowScale = (GetRValue(colors.stageTop) > 128) ? 1.0f : 0.35f;
+    float W = (float)fullW, H = (float)fullH;
+    D2DGlow(rt, W * 0.14f - originX, H * 1.04f - originY, W * 0.55f,
+            RGB(243, 164, 193), 0.50f * glowScale);
+    D2DGlow(rt, W * 0.88f - originX, H * 1.06f - originY, W * 0.50f,
+            RGB(250, 190, 140), 0.42f * glowScale);
+    D2DGlow(rt, W * 0.92f - originX, -H * 0.10f - originY, W * 0.46f,
+            RGB(158, 158, 235), 0.38f * glowScale);
+}
+
+// Clips a child window to a rounded-rectangle shape, so a floating
+// surface has no square corners for the stage to show through.
+static void SetRoundedRegion(HWND hwnd, int w, int h, int radiusPx) {
+    if (!hwnd || w <= 0 || h <= 0) return;
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1,
+                                  radiusPx * 2, radiusPx * 2);
+    if (rgn) SetWindowRgn(hwnd, rgn, TRUE);
+}
+
+// A DirectWrite text format. Sizes are pixels (the render target
+// runs at 96 DPI). Names get character ellipsis trimming, the
+// DirectWrite counterpart of the GDI DT_END_ELLIPSIS the layout
+// was built around. The caller releases the format.
+static IDWriteTextFormat* D2DTextFormat(
+        float sizePx, DWRITE_FONT_WEIGHT weight,
+        const wchar_t* family = L"Segoe UI Variable Text") {
+    if (!D2DEnsure()) return nullptr;
+    IDWriteTextFormat* fmt = nullptr;
+    if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            sizePx, L"", &fmt)))
+        return nullptr;
+    if (!g_ellipsisSign)
+        g_dwFactory->CreateEllipsisTrimmingSign(fmt, &g_ellipsisSign);
+    if (g_ellipsisSign) {
+        DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        fmt->SetTrimming(&trim, g_ellipsisSign);
+    }
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    return fmt;
+}
+
+static void D2DDrawText(ID2D1RenderTarget* rt, const std::wstring& text,
+                        const RECT& rc, IDWriteTextFormat* fmt, COLORREF c,
+                        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        float a = 1.0f) {
+    if (!fmt) return;
+    fmt->SetTextAlignment(align);
+    fmt->SetParagraphAlignment(valign);
+    ID2D1SolidColorBrush* br = D2DBrush(rt, c, a);
+    if (!br) return;
+    rt->DrawText(text.c_str(), (UINT32)text.size(), fmt, D2DRect(rc), br,
+                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    br->Release();
+}
+
+static float D2DMeasureText(IDWriteTextFormat* fmt, const std::wstring& s) {
+    if (!fmt || !g_dwFactory) return 0;
+    IDWriteTextLayout* layout = nullptr;
+    if (FAILED(g_dwFactory->CreateTextLayout(s.c_str(), (UINT32)s.size(), fmt,
+                                             100000.0f, 100000.0f, &layout)))
+        return 0;
+    DWRITE_TEXT_METRICS m = {};
+    layout->GetMetrics(&m);
+    layout->Release();
+    return m.width;
+}
+
+// Draws one owner-drawn main-window button into the DRAWITEMSTRUCT.
+static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
+    const auto& colors = ThemeGetColors();
+    RECT rc = dis->rcItem;
+    ID2D1RenderTarget* rt = D2DBegin(dis->hDC, rc);
+    if (!rt) return;
+    int id = (int)dis->CtlID;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool focused = (dis->itemState & ODS_FOCUS) != 0;
+    // All three action buttons are uniform white pills, as in
+    // the chosen design - Save is not singled out in blue.
+    bool accent = false;
+    // Header chrome (gear and the window controls) sits directly
+    // on the window ground: no box of its own, just the glyph.
+    bool chrome = (id == IDC_BTN_ADV || id == IDC_BTN_MIN ||
+                   id == IDC_BTN_MAX || id == IDC_BTN_CLOSE);
+    bool fab = (id == IDC_BTN_FAB);
+
+    COLORREF fill, txt, edge;
+    if (disabled) {
+        fill = colors.controlBg;
+        txt = colors.textDim;
+        edge = colors.controlBorder;
+    } else if (chrome) {
+        // Floating glass chips on the stage.
+        fill = pressed ? (id == IDC_BTN_CLOSE ? RGB(232, 17, 35)
+                                              : BlendColor(colors.glass, colors.accent, 0.25))
+                       : colors.glass;
+        txt = (pressed && id == IDC_BTN_CLOSE) ? RGB(255, 255, 255) : colors.text;
+        edge = BlendColor(colors.controlBorder, colors.glass, 0.4);
+    } else if (fab) {
+        // The layout FAB: a solid accent disc floating on the
+        // stage, with a white glyph.
+        fill = pressed ? BlendColor(colors.accent, RGB(0, 0, 0), 0.18)
+                       : colors.accent;
+        txt = RGB(255, 255, 255);
+        edge = fill;
+    } else if (accent) {
+        // The canvas design's Save is a solid accent block with
+        // white text.
+        fill = pressed ? BlendColor(colors.accent, RGB(0, 0, 0), 0.18)
+                       : colors.accent;
+        txt = RGB(255, 255, 255);
+        edge = fill;
+    } else {
+        fill = pressed ? BlendColor(colors.controlBg, colors.accent, 0.25)
+                       : colors.controlBg;
+        txt = colors.text;
+        edge = colors.controlBorder;
+    }
+    float radius = fab ? (float)Dpi(24)
+                       : (chrome ? (float)Dpi(8) : (float)Dpi(10));
+    // Paint the whole button rectangle with the surface it sits
+    // on first. Only the rounded shape was painted before, so the
+    // rectangle's corners kept whatever was underneath showing
+    // through - a rectangular ghost around every button. (The
+    // buttons also carry rounded window regions now, so the
+    // corners outside the shape are not part of the window.)
+    D2DFillRectC(rt, rc, fab ? fill : colors.glass);
+    if (!chrome) D2DShadow(rt, rc, radius);
+    D2DFillRounded(rt, rc, radius, fill);
+    if (!chrome) D2DStrokeRounded(rt, rc, radius, edge, 1.0f);
+    if (focused && !disabled) {
+        RECT frc = rc;
+        InflateRect(&frc, -Dpi(2), -Dpi(2));
+        ID2D1StrokeStyle* dash = nullptr;
+        g_d2dFactory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.0f,
+                D2D1_DASH_STYLE_DASH, 0.0f),
+            nullptr, 0, &dash);
+        D2DStrokeRounded(rt, frc, radius, txt, 1.0f, 1.0f, dash);
+        if (dash) dash->Release();
+    }
+
+    // Label text from the window caption; the glyph and label are
+    // measured with DirectWrite and centred as one group.
+    wchar_t label[64] = {};
+    GetWindowTextW(dis->hwndItem, label, 64);
+    bool hasLabel = label[0] != L'\0';
+    bool chevron = (id == IDC_BTN_EDIT);
+
+    const wchar_t* glyph = ButtonGlyph(id);
+    if (id == IDC_BTN_MAX && g_hMainWnd && IsZoomed(g_hMainWnd))
+        glyph = L"\uE923";  // ChromeRestore
+    IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(fab ? 18 : 12),
+        DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+    IDWriteTextFormat* labelFmt = D2DTextFormat((float)Dpi(13),
+        DWRITE_FONT_WEIGHT_NORMAL);
+    float glyphW = glyph ? D2DMeasureText(iconFmt, std::wstring(glyph, 1)) : 0;
+    float textW = hasLabel ? D2DMeasureText(labelFmt, label) : 0;
+    float chevW = chevron ? (float)Dpi(12) : 0;
+    float gap = (glyph && hasLabel) ? (float)Dpi(5) : 0;
+    float totalW = glyphW + gap + textW + chevW;
+    float x = rc.left + ((rc.right - rc.left) - totalW) / 2.0f;
+    if (glyph) {
+        RECT grc = { (LONG)x, rc.top, (LONG)(x + glyphW + Dpi(2)), rc.bottom };
+        D2DDrawText(rt, std::wstring(glyph, 1), grc, iconFmt, txt,
+                    DWRITE_TEXT_ALIGNMENT_LEADING);
+        x += glyphW + gap;
+    }
+    if (hasLabel) {
+        RECT trc = { (LONG)x, rc.top, (LONG)(x + textW + Dpi(2)), rc.bottom };
+        D2DDrawText(rt, label, trc, labelFmt, txt, DWRITE_TEXT_ALIGNMENT_LEADING);
+        x += textW;
+    }
+    if (chevron) {
+        RECT crc = { (LONG)(x + Dpi(2)), rc.top, rc.right, rc.bottom };
+        D2DDrawText(rt, L"\uE70D", crc, iconFmt, txt,
+                    DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    if (iconFmt) iconFmt->Release();
+    if (labelFmt) labelFmt->Release();
+    D2DEnd();
 }
 
 static HWND CreateEdit(HWND parent, int id, int x, int y, int w, int h) {
@@ -175,8 +627,8 @@ static HWND CreateMultiLineEdit(HWND parent, int id, int x, int y, int w, int h)
 // whenever the theme changes, not only at creation.
 static void ApplyDetailsListColors(HWND lv) {
     const auto& colors = ThemeGetColors();
-    ListView_SetBkColor(lv, colors.controlBg);
-    ListView_SetTextBkColor(lv, colors.controlBg);
+    ListView_SetBkColor(lv, colors.glass);
+    ListView_SetTextBkColor(lv, colors.glass);
     ListView_SetTextColor(lv, colors.text);
 }
 
@@ -186,7 +638,7 @@ static void ApplyDetailsListColors(HWND lv) {
 // with the window (see the WM_SIZE handler).
 static HWND CreateDetailsList(HWND parent, int id, int x, int y, int w, int h) {
     HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP |
         LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS,
         x, y, w, h, parent, (HMENU)(intptr_t)id, g_hInst, NULL);
     SetFont(lv);
@@ -352,33 +804,38 @@ static POINT UIToDisplay(const EditorState& state, int ux, int uy) {
 
 // Star badge marking the primary display, drawn as a shape in the
 // box's top-left corner - not as a "(main)" text suffix.
-static void DrawPrimaryBadge(HDC hdc, const RECT& box) {
+static void DrawPrimaryBadge(ID2D1RenderTarget* rt, const RECT& box) {
     const auto& colors = ThemeGetColors();
     int d = Dpi(16);
-    int bx = box.left + Dpi(4), by = box.top + Dpi(4);
-    HBRUSH hBadge = CreateSolidBrush(colors.monitorPrimaryBorder);
-    HPEN hBadgePen = CreatePen(PS_SOLID, 1, colors.monitorPrimaryBorder);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hBadge);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hBadgePen);
-    Ellipse(hdc, bx, by, bx + d, by + d);
-    double cx = bx + d / 2.0, cy = by + d / 2.0;
-    double rO = d * 0.36, rI = d * 0.16;
-    POINT pts[10];
-    for (int k = 0; k < 10; k++) {
-        double ang = -1.5707963267948966 + k * 0.6283185307179586;
-        double r = (k % 2 == 0) ? rO : rI;
-        pts[k].x = (LONG)(cx + r * std::cos(ang));
-        pts[k].y = (LONG)(cy + r * std::sin(ang));
+    RECT badge = { box.left + Dpi(4), box.top + Dpi(4),
+                   box.left + Dpi(4) + d, box.top + Dpi(4) + d };
+    D2DFillEllipse(rt, badge, colors.monitorPrimaryBorder);
+    ID2D1PathGeometry* geo = nullptr;
+    if (!g_d2dFactory || FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo)
+        return;
+    ID2D1GeometrySink* sink = nullptr;
+    if (SUCCEEDED(geo->Open(&sink)) && sink) {
+        double cx = (badge.left + badge.right) / 2.0;
+        double cy = (badge.top + badge.bottom) / 2.0;
+        double rO = d * 0.36, rI = d * 0.16;
+        for (int k = 0; k < 10; k++) {
+            double ang = -1.5707963267948966 + k * 0.6283185307179586;
+            double r = (k % 2 == 0) ? rO : rI;
+            D2D1_POINT_2F p = D2D1::Point2F((float)(cx + r * std::cos(ang)),
+                                            (float)(cy + r * std::sin(ang)));
+            if (k == 0) sink->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+            else sink->AddLine(p);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        sink->Release();
+        ID2D1SolidColorBrush* br = D2DBrush(rt, RGB(255, 255, 255));
+        if (br) {
+            rt->FillGeometry(geo, br);
+            br->Release();
+        }
     }
-    HBRUSH hStar = CreateSolidBrush(RGB(255, 255, 255));
-    SelectObject(hdc, hStar);
-    SelectObject(hdc, GetStockObject(NULL_PEN));
-    Polygon(hdc, pts, 10);
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hStar);
-    DeleteObject(hBadgePen);
-    DeleteObject(hBadge);
+    geo->Release();
 }
 
 // Index badge: the display's number as a small filled chip in the
@@ -386,35 +843,53 @@ static void DrawPrimaryBadge(HDC hdc, const RECT& box) {
 // number is part of the tile's furniture, not of the name line, so
 // the name is typeset on its own and the number never competes with
 // it for the line's width.
-static void DrawIndexBadge(HDC hdc, const RECT& box, int index, COLORREF chipColor) {
+static void DrawIndexBadge(ID2D1RenderTarget* rt, const RECT& box, int index,
+                           COLORREF chipColor) {
     std::wstring num = std::to_wstring(index);
-    HFONT hBadgeFont = CreateFontW(-Dpi(10), 0, 0, 0, FW_BOLD, FALSE, FALSE,
-                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                   CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                   DEFAULT_PITCH, L"Segoe UI");
-    HFONT hOldF = (HFONT)SelectObject(hdc, hBadgeFont);
-    SIZE sz = {};
-    GetTextExtentPoint32W(hdc, num.c_str(), (int)num.size(), &sz);
+    IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(10),
+                                           DWRITE_FONT_WEIGHT_BOLD);
+    float tw = D2DMeasureText(fmt, num);
     int chipH = Dpi(16);
-    int chipW = sz.cx + Dpi(9);
+    int chipW = (int)(tw + 0.5f) + Dpi(9);
     if (chipW < chipH) chipW = chipH;
-    int x1 = box.right - Dpi(4), y0 = box.top + Dpi(4);
-    int x0 = x1 - chipW, y1 = y0 + chipH;
-    HBRUSH hChip = CreateSolidBrush(chipColor);
-    HPEN hChipPen = CreatePen(PS_SOLID, 1, chipColor);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hChip);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hChipPen);
-    RoundRect(hdc, x0, y0, x1, y1, Dpi(6), Dpi(6));
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hChipPen);
-    DeleteObject(hChip);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(255, 255, 255));
-    RECT txtRc = { x0, y0, x1, y1 };
-    DrawTextW(hdc, num.c_str(), -1, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, hOldF);
-    DeleteObject(hBadgeFont);
+    RECT chip = { box.right - Dpi(4) - chipW, box.top + Dpi(4),
+                  box.right - Dpi(4), box.top + Dpi(4) + chipH };
+    D2DFillRounded(rt, chip, (float)Dpi(6), chipColor);
+    D2DDrawText(rt, num, chip, fmt, RGB(255, 255, 255));
+    if (fmt) fmt->Release();
+}
+
+// A star centred at (cx, cy) with outer radius r, filled in c on
+// a disc of discColor - the primary marker of the canvas design,
+// a gold rosette sitting on the tile's top-right corner.
+static void DrawScreenStar(ID2D1RenderTarget* rt, float cx, float cy,
+                           float r, COLORREF discColor) {
+    RECT disc = { (LONG)(cx - r), (LONG)(cy - r), (LONG)(cx + r), (LONG)(cy + r) };
+    D2DFillEllipse(rt, disc, discColor);
+    ID2D1PathGeometry* geo = nullptr;
+    if (!g_d2dFactory || FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo)
+        return;
+    ID2D1GeometrySink* sink = nullptr;
+    if (SUCCEEDED(geo->Open(&sink)) && sink) {
+        double rO = r * 0.62, rI = r * 0.28;
+        for (int k = 0; k < 10; k++) {
+            double ang = -1.5707963267948966 + k * 0.6283185307179586;
+            double rr = (k % 2 == 0) ? rO : rI;
+            D2D1_POINT_2F p = D2D1::Point2F((float)(cx + rr * std::cos(ang)),
+                                            (float)(cy + rr * std::sin(ang)));
+            if (k == 0) sink->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+            else sink->AddLine(p);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        sink->Release();
+        ID2D1SolidColorBrush* br = D2DBrush(rt, RGB(255, 255, 255));
+        if (br) {
+            rt->FillGeometry(geo, br);
+            br->Release();
+        }
+    }
+    geo->Release();
 }
 
 // One monitor tile: a bezel in the frame colour around a screen
@@ -425,36 +900,148 @@ static void DrawIndexBadge(HDC hdc, const RECT& box, int index, COLORREF chipCol
 // own line (it ellipsizes in place). The index rides in a corner
 // badge, and the primary display takes the primary palette and a
 // star badge - shapes, not text suffixes.
-static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
+static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                             const std::wstring& name, LONG width, LONG height,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
                             COLORREF textColor, COLORREF dimColor) {
-    int radius = Dpi(4);
-    HBRUSH hFrame = CreateSolidBrush(frameColor);
-    HPEN hFramePen = CreatePen(dashed ? PS_DASH : PS_SOLID, 1, frameColor);
-    HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hFrame);
-    HPEN hOldP = (HPEN)SelectObject(hdc, hFramePen);
-    RoundRect(hdc, box.left, box.top, box.right, box.bottom, radius, radius);
-
+    float radius = (float)Dpi(13);
     RECT scr = box;
-    int bezel = frameWidth + Dpi(1);
-    InflateRect(&scr, -bezel, -bezel);
-    HBRUSH hScreen = CreateSolidBrush(screenColor);
-    SelectObject(hdc, hScreen);
-    SelectObject(hdc, GetStockObject(NULL_PEN));
-    RoundRect(hdc, scr.left, scr.top, scr.right, scr.bottom, radius, radius);
-    SelectObject(hdc, hOldP);
-    SelectObject(hdc, hOldB);
-    DeleteObject(hScreen);
-    DeleteObject(hFramePen);
-    DeleteObject(hFrame);
+    if (frameWidth == 0) {
+        // Canvas design: the tile is a physical screen - a thin
+        // dark bezel around a gradient display surface in this
+        // display's own colour pair. The name and resolution sit
+        // at the screen's top-left in white, the display's
+        // number chip at its bottom-right, and the primary's
+        // gold star inside its top-right corner. Tiles still share edges exactly (the
+        // layout computes them from cumulative coordinates); the
+        // bezel is what keeps neighbours distinct where they meet.
+        const auto& tcols = ThemeGetColors();
+        const TileGradient& grad = ThemeGetTileGradient(index);
+        float brad = (float)Dpi(7);
+        // A soft shadow under the monitor, then the monitor
+        // itself: a thin dark bezel with a slightly deeper chin
+        // at the bottom, like the physical screens in the chosen
+        // design. The outer box is still the exact cumulative
+        // tile, so neighbours share edges exactly; the bezel and
+        // chin are inside it.
+        RECT shadow = box;
+        OffsetRect(&shadow, 0, Dpi(4));
+        D2DFillRounded(rt, shadow, brad, RGB(30, 27, 46), 0.16f);
+        D2DFillRounded(rt, box, brad, tcols.bezel);
+        RECT inner = box;
+        int bez = Dpi(3);
+        inner.left += bez;
+        inner.top += bez;
+        inner.right -= bez;
+        inner.bottom -= Dpi(8);
+        D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
 
-    SetBkMode(hdc, TRANSPARENT);
+        int innerH = inner.bottom - inner.top;
+        // The name and the resolution identify the display, so
+        // both lines always show. Short tiles use a compact
+        // tier instead of dropping the resolution (a tile with
+        // no resolution read as if its size were unknown), and
+        // the number chip sits at the bottom-right so the two
+        // lines at the top-left never collide with it.
+        bool compact = innerH < Dpi(56);
+        float nameSize = (float)Dpi(13);
+        if (innerH >= Dpi(80)) {
+            int sz = innerH / 6;
+            if (sz > Dpi(18)) sz = Dpi(18);
+            nameSize = (float)sz;
+        }
+        if (compact) nameSize = (float)Dpi(10);
+        IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
+        IDWriteTextFormat* resFmt = D2DTextFormat(
+            (float)(compact ? Dpi(9) : Dpi(11)),
+            DWRITE_FONT_WEIGHT_NORMAL);
+        RECT nameRc = inner;
+        nameRc.left += Dpi(12);
+        nameRc.right -= isPrimary ? Dpi(30) : Dpi(12);
+        nameRc.top += compact ? Dpi(6) : Dpi(10);
+        nameRc.bottom = nameRc.top + (int)nameSize + (compact ? Dpi(2) : Dpi(3));
+        D2DDrawText(rt, name, nameRc, nameFmt, RGB(255, 255, 255),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        {
+            std::wstring res = std::to_wstring(width) + L"x" +
+                               std::to_wstring(height);
+            RECT resRc = inner;
+            resRc.left += Dpi(12);
+            resRc.right -= Dpi(12);
+            resRc.top = nameRc.bottom;
+            resRc.bottom = resRc.top + (compact ? Dpi(11) : Dpi(15));
+            D2DDrawText(rt, res, resRc, resFmt, RGB(255, 255, 255),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 0.85f);
+        }
+        if (nameFmt) nameFmt->Release();
+        if (resFmt) resFmt->Release();
+
+        // Number chip, bottom-right of the screen: the display's
+        // number, so a tile can be told from another that shares
+        // its name and matched to the display it shows.
+        std::wstring num = std::to_wstring(index);
+        IDWriteTextFormat* chipFmt = D2DTextFormat((float)Dpi(11),
+            DWRITE_FONT_WEIGHT_BOLD);
+        float tw = D2DMeasureText(chipFmt, num);
+        int chipH = Dpi(17);
+        int chipW = (int)(tw + 0.5f) + Dpi(10);
+        if (chipW < chipH) chipW = chipH;
+        RECT chip = { inner.right - Dpi(10) - chipW,
+                      inner.bottom - Dpi(9) - chipH,
+                      inner.right - Dpi(10),
+                      inner.bottom - Dpi(9) };
+        D2DFillRounded(rt, chip, (float)Dpi(6), RGB(255, 255, 255), 0.30f);
+        D2DDrawText(rt, num, chip, chipFmt, RGB(255, 255, 255));
+        if (chipFmt) chipFmt->Release();
+
+        if (isPrimary) {
+            // The gold star sits wholly inside the monitor's
+            // top-right corner: on a corner shared with the
+            // neighbouring tile it read as belonging to either.
+            DrawScreenStar(rt, (float)(box.right - Dpi(15)),
+                           (float)(box.top + Dpi(15)), (float)Dpi(12),
+                           RGB(245, 183, 49));
+        }
+        return;
+    } else {
+        // The editor's bezel tile: frame-colour body, screen inset.
+        D2DFillRounded(rt, box, radius, frameColor);
+        if (dashed) {
+            ID2D1StrokeStyle* dash = nullptr;
+            g_d2dFactory->CreateStrokeStyle(
+                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT,
+                    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                    D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_DASH, 0.0f),
+                nullptr, 0, &dash);
+            RECT ir = box;
+            InflateRect(&ir, -1, -1);
+            D2DStrokeRounded(rt, ir, radius, frameColor, 1.0f, 1.0f, dash);
+            if (dash) dash->Release();
+        }
+        int bezel = frameWidth + Dpi(1);
+        InflateRect(&scr, -bezel, -bezel);
+        D2DFillRounded(rt, scr, radius, screenColor);
+    }
+
     const std::wstring& label = name;
     int innerH = scr.bottom - scr.top;
-    HFONT hOldF = (HFONT)SelectObject(hdc, g_hFont);
-    SetTextColor(hdc, textColor);
+    // On a large tile the name grows with the tile, as in the
+    // sample; the standard font would look lost on it. The name
+    // face is the Display variant of the UI family.
+    float nameSize = (float)Dpi(14);
+    if (innerH >= Dpi(90)) {
+        int sz = innerH / 6;
+        if (sz > Dpi(21)) sz = Dpi(21);
+        nameSize = (float)sz;
+    }
+    IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
+        DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI Variable Display");
+    IDWriteTextFormat* resFmt = D2DTextFormat((float)Dpi(10),
+        DWRITE_FONT_WEIGHT_NORMAL);
     if (innerH >= Dpi(40)) {
         RECT nameRc = scr;
         nameRc.left += Dpi(6);
@@ -471,23 +1058,15 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
             if (nameRc.right > box.right - Dpi(26))
                 nameRc.right = box.right - Dpi(26);
         }
-        DrawTextW(hdc, label.c_str(), -1, &nameRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        D2DDrawText(rt, label, nameRc, nameFmt, textColor);
 
-        HFONT hSmall = CreateFontW(-Dpi(10), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                   CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                   DEFAULT_PITCH, L"Segoe UI");
-        SelectObject(hdc, hSmall);
-        SetTextColor(hdc, dimColor);
         std::wstring res = std::to_wstring(width) + L"x" + std::to_wstring(height);
         RECT resRc = scr;
         resRc.left += Dpi(6);
         resRc.right -= Dpi(6);
         resRc.top = nameRc.bottom;
         resRc.bottom = resRc.top + (innerH / 4 > Dpi(12) ? innerH / 4 : Dpi(12));
-        DrawTextW(hdc, res.c_str(), -1, &resRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(hdc, g_hFont);
-        DeleteObject(hSmall);
+        D2DDrawText(rt, res, resRc, resFmt, dimColor);
     } else {
         // Too short for two lines: the name line alone, centred.
         // The line spans the badges' vertical span, so keep its
@@ -499,12 +1078,13 @@ static void DrawMonitorTile(HDC hdc, const RECT& box, int index,
             oneRc.left = box.left + Dpi(22);
         if (oneRc.right > box.right - Dpi(26))
             oneRc.right = box.right - Dpi(26);
-        DrawTextW(hdc, label.c_str(), -1, &oneRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        D2DDrawText(rt, label, oneRc, nameFmt, textColor);
     }
-    SelectObject(hdc, hOldF);
+    if (nameFmt) nameFmt->Release();
+    if (resFmt) resFmt->Release();
 
-    if (isPrimary) DrawPrimaryBadge(hdc, box);
-    DrawIndexBadge(hdc, box, index, frameColor);
+    if (isPrimary) DrawPrimaryBadge(rt, box);
+    DrawIndexBadge(rt, box, index, frameColor);
 }
 
 static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
@@ -539,6 +1119,10 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
     state.offsetX = pad + (int)((drawW - state.totalW * state.scale) / 2);
     state.offsetY = pad + (int)((drawH - state.totalH * state.scale) / 2);
 
+    // The tiles render through Direct2D (see DrawMonitorTile);
+    // the editor's own background and hint text stay GDI.
+    ID2D1RenderTarget* rt = D2DBegin(hdc, rc);
+
     // Draw inactive monitors first (behind active)
     for (size_t i = 0; i < state.monitorRects.size(); i++) {
         auto& mr = state.monitorRects[i];
@@ -552,7 +1136,7 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
         int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
                       ? state.displayIndices[i] : (int)i;
-        DrawMonitorTile(hdc, boxRc, dispIdx, tileName, mr.width, mr.height,
+        if (rt) DrawMonitorTile(rt, boxRc, dispIdx, tileName, mr.width, mr.height,
                         colors.monitorInactive, colors.monitorInactiveBorder,
                         1, true, false, colors.textDim, colors.textDim);
     }
@@ -589,10 +1173,11 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         std::wstring tileName = (i < state.names.size()) ? state.names[i] : L"Unknown";
         int dispIdx = (i < state.displayIndices.size() && state.displayIndices[i] >= 0)
                       ? state.displayIndices[i] : (int)i;
-        DrawMonitorTile(hdc, boxRc, dispIdx, tileName, mr.width, mr.height,
+        if (rt) DrawMonitorTile(rt, boxRc, dispIdx, tileName, mr.width, mr.height,
                         bgColor, borderColor, borderWidth, false, isPrimary,
                         colors.text, colors.textDim);
     }
+    if (rt) D2DEnd();
 
     // Draw hint text
     SetBkMode(hdc, TRANSPARENT);
@@ -997,9 +1582,21 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 // --- Status bar (original) ---
 
-static void SetStatus(const std::wstring& text) {
-    g_statusText = text;
-    InvalidateRect(g_hStatus, NULL, TRUE);
+// There is no status line. State is conveyed by the controls
+// themselves - Load enables only when a profile is selected,
+// and every action's result is visible in the list or on the
+// stage - so transient confirmations are not displayed
+// anywhere. Failures go through ReportError instead, so they
+// cannot be missed.
+static void SetStatus(const std::wstring&) {}
+
+static void ReportError(const std::wstring& text) {
+    MessageBoxW(g_hMainWnd, text.c_str(), L"Display Toggle",
+                MB_OK | MB_ICONERROR);
+}
+
+static void SetIdleStatus() {
+    SetStatus(L"Ready");
 }
 
 // --- Loadability check ---
@@ -1028,6 +1625,138 @@ static void RefreshPresent() {
     g_presentDisplays = GetCurrentDisplayList();
 }
 
+// Per-display availability with the same matching rule as
+// CountAvailableDisplays (friendly name, then size), so the card's
+// miniature can show which of a profile's displays are missing.
+static std::vector<char> PerDisplayAvailable(const std::vector<DisplayInfo>& prof,
+                                             const std::vector<DisplayInfo>& cur) {
+    std::vector<char> avail(prof.size(), 0);
+    std::vector<bool> used(cur.size(), false);
+    for (size_t i = 0; i < prof.size(); i++) {
+        for (size_t k = 0; k < cur.size(); k++) {
+            if (used[k]) continue;
+            if (cur[k].friendlyName != prof[i].friendlyName) continue;
+            if (cur[k].width > 0 && cur[k].height > 0 &&
+                (cur[k].width != prof[i].width || cur[k].height != prof[i].height)) continue;
+            used[k] = true;
+            avail[i] = 1;
+            break;
+        }
+    }
+    return avail;
+}
+
+// A miniature of an arrangement: the same cumulative-edge geometry
+// as the main layout at thumbnail size. Available displays are
+// filled (the primary in the primary palette); a display that is
+// not currently connected is drawn hollow, so a profile's state
+// reads from the picture instead of from a "(2 of 4 ...)" caption.
+static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
+                                 const std::vector<DisplayInfo>& displays,
+                                 const std::vector<char>& avail) {
+    if (displays.empty()) return;
+    const auto& colors = ThemeGetColors();
+    LONG minX = 0, minY = 0, maxX = 0, maxY = 0;
+    for (auto& d : displays) {
+        if (d.x < minX) minX = d.x;
+        if (d.y < minY) minY = d.y;
+        if (d.x + d.width > maxX) maxX = d.x + d.width;
+        if (d.y + d.height > maxY) maxY = d.y + d.height;
+    }
+    LONG totalW = maxX - minX, totalH = maxY - minY;
+    if (totalW <= 0 || totalH <= 0) return;
+    int aw = area.right - area.left, ah = area.bottom - area.top;
+    double scale = (std::min)((double)aw / totalW, (double)ah / totalH);
+    if (g_cardGlyphMaxW > 0 && g_cardGlyphMaxH > 0) {
+        double cap = (std::min)((double)aw / g_cardGlyphMaxW,
+                                (double)ah / g_cardGlyphMaxH);
+        if (cap < scale) scale = cap;
+    }
+    int gw = (int)std::lround(totalW * scale), gh = (int)std::lround(totalH * scale);
+    int ox = area.left + (aw - gw) / 2, oy = area.top + (ah - gh) / 2;
+    for (size_t i = 0; i < displays.size(); i++) {
+        auto& d = displays[i];
+        RECT tr;
+        tr.left = ox + (int)std::lround((d.x - minX) * scale);
+        tr.top = oy + (int)std::lround((d.y - minY) * scale);
+        tr.right = ox + (int)std::lround((d.x + d.width - minX) * scale);
+        tr.bottom = oy + (int)std::lround((d.y + d.height - minY) * scale);
+        if (tr.right - tr.left < 2) tr.right = tr.left + 2;
+        if (tr.bottom - tr.top < 2) tr.bottom = tr.top + 2;
+        bool isAvail = i < avail.size() && avail[i];
+        if (isAvail) {
+            // Each miniature carries its display's own gradient
+            // colour - the same identity the main tiles use - with
+            // the bezel outline, so adjacent miniatures never merge
+            // into one blob and the arrangement keeps reading.
+            D2DFillRounded(rt, tr, (float)Dpi(3),
+                           ThemeGetTileGradient((int)i).top);
+            D2DStrokeRounded(rt, tr, (float)Dpi(3), colors.bezel, 1.0f);
+        } else {
+            D2DStrokeRounded(rt, tr, (float)Dpi(3),
+                             colors.monitorInactiveBorder, 1.0f);
+        }
+    }
+}
+
+// Draws one profile card (owner-drawn listbox item): the profile's
+// arrangement as a miniature, its name beneath, and a status dot
+// (green: everything available; amber: some displays missing).
+static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
+    RECT rc = dis->rcItem;
+    const auto& colors = ThemeGetColors();
+    RECT listRc;
+    GetClientRect(dis->hwndItem, &listRc);
+    ID2D1RenderTarget* rt = D2DBegin(dis->hDC, listRc);
+    if (!rt) return;
+    // The rail is one glass surface: rows paint on glass, and the
+    // selected row is a tinted rounded highlight over it.
+    D2DFillRectC(rt, rc, colors.glass);
+    int idx = (int)dis->itemID;
+    if (idx < 0 || idx >= (int)g_profileCards.size()) {
+        D2DEnd();
+        return;
+    }
+    const auto& card = g_profileCards[idx];
+    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+
+    RECT rowRc = rc;
+    InflateRect(&rowRc, -Dpi(5), -Dpi(3));
+    if (selected) {
+        D2DFillRounded(rt, rowRc, (float)Dpi(10),
+                       BlendColor(colors.accent, colors.glass, 0.84));
+        D2DStrokeRounded(rt, rowRc, (float)Dpi(10),
+                         BlendColor(colors.accent, colors.glass, 0.35), 1.0f);
+    }
+
+    // A rail row: the profile's arrangement miniature on the left,
+    // its name beside it, the availability dot at the right end.
+    int rowMidY = (rowRc.top + rowRc.bottom) / 2;
+    RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
+                     rowRc.left + Dpi(7) + Dpi(52), rowMidY + Dpi(20) };
+    DrawArrangementGlyph(rt, glyphRc, card.displays, card.available);
+
+    int availCount = 0;
+    for (char a : card.available) if (a) availCount++;
+    bool allAvailable = availCount == (int)card.displays.size() &&
+                        !card.displays.empty();
+
+    IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(13),
+        selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+    RECT nameRc = { glyphRc.right + Dpi(8), rowRc.top,
+                    rowRc.right - Dpi(10), rowRc.bottom };
+    // Availability is read off the name itself: a profile whose
+    // displays are not all connected is dimmed, not flagged by
+    // a lone dot at the row's end that explains nothing. The
+    // glyph already shows which of its displays are missing,
+    // and the Load button's state carries the rest.
+    D2DDrawText(rt, card.name, nameRc, nameFmt,
+                allAvailable ? colors.text : colors.textDim,
+                DWRITE_TEXT_ALIGNMENT_LEADING);
+    if (nameFmt) nameFmt->Release();
+    D2DEnd();
+}
+
 static void RefreshProfileList() {
     int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
     for (int i = 0; i < count; i++) {
@@ -1036,29 +1765,49 @@ static void RefreshProfileList() {
     }
 
     SendMessageW(g_hProfileList, LB_RESETCONTENT, 0, 0);
+    g_profileCards.clear();
 
-    // Add present as first entry
-    std::wstring presentText = L"present (" + std::to_wstring(g_presentDisplays.size()) + L" displays)";
-    int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)presentText.c_str());
+    // Add present as first entry. The items are owner-drawn cards;
+    // the string is only the name (never shown as a text row), and
+    // the item data keeps carrying the profile name ("" = present)
+    // for the selection handler.
+    {
+        ProfileCardData card;
+        card.name = L"present";
+        card.isPresent = true;
+        card.displays = g_presentDisplays;
+        card.available.assign(g_presentDisplays.size(), 1);
+        g_profileCards.push_back(std::move(card));
+    }
+    int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)L"present");
     SendMessageW(g_hProfileList, LB_SETITEMDATA, idx, (LPARAM)new std::wstring(L""));
 
-    // Add saved profiles with availability info
+    // Add saved profiles with their saved arrangements
     auto profiles = GetProfileList();
     for (auto& p : profiles) {
-        auto displays = GetProfileDisplayList(p.name);
-        int available = CountAvailableDisplays(ToDisplayIds(displays), ToDisplayIds(g_presentDisplays));
-        // Availability in words, not a bare "2/4" fraction: all of the
-        // profile's displays connected reads like the present entry,
-        // a partial match says how many of them are available.
-        std::wstring entry;
-        if (available == (int)p.displayCount) {
-            entry = p.name + L"  (" + std::to_wstring(p.displayCount) + L" displays)";
-        } else {
-            entry = p.name + L"  (" + std::to_wstring(available) + L" of " +
-                    std::to_wstring(p.displayCount) + L" displays available)";
+        ProfileCardData card;
+        card.name = p.name;
+        card.displays = GetProfileDisplayList(p.name);
+        card.available = PerDisplayAvailable(card.displays, g_presentDisplays);
+        g_profileCards.push_back(std::move(card));
+        int idx2 = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)p.name.c_str());
+        SendMessageW(g_hProfileList, LB_SETITEMDATA, idx2, (LPARAM)new std::wstring(p.name));
+    }
+
+    // One shared thumbnail scale for all cards, from the largest
+    // arrangement extent (see DrawArrangementGlyph).
+    g_cardGlyphMaxW = 0;
+    g_cardGlyphMaxH = 0;
+    for (auto& c : g_profileCards) {
+        LONG minX = 0, minY = 0, maxX = 0, maxY = 0;
+        for (auto& d : c.displays) {
+            if (d.x < minX) minX = d.x;
+            if (d.y < minY) minY = d.y;
+            if (d.x + d.width > maxX) maxX = d.x + d.width;
+            if (d.y + d.height > maxY) maxY = d.y + d.height;
         }
-        int idx = (int)SendMessageW(g_hProfileList, LB_ADDSTRING, 0, (LPARAM)entry.c_str());
-        SendMessageW(g_hProfileList, LB_SETITEMDATA, idx, (LPARAM)new std::wstring(p.name));
+        if (maxX - minX > g_cardGlyphMaxW) g_cardGlyphMaxW = maxX - minX;
+        if (maxY - minY > g_cardGlyphMaxH) g_cardGlyphMaxH = maxY - minY;
     }
 
     // Re-select current item
@@ -1112,6 +1861,24 @@ static void UpdateDetails() {
     }
 }
 
+// Fits the profile cards to the list's height: the cards share
+// the column evenly (never below the compact minimum), so the
+// left column is filled the way the design sample fills it
+// instead of stacking short rows at the top.
+static void UpdateCardHeights() {
+    if (!g_hProfileList) return;
+    int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
+    if (count <= 0) return;
+    // Rail rows are a fixed height in the canvas design; the rail
+    // scrolls when the profiles outgrow it instead of stretching
+    // the rows to fill the column.
+    int h = Dpi(56);
+    g_cardItemHeight = h;
+    for (int i = 0; i < count; i++)
+        SendMessageW(g_hProfileList, LB_SETITEMHEIGHT, i, h);
+    InvalidateRect(g_hProfileList, NULL, TRUE);
+}
+
 static void GeneratePresentDefaultName() {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -1132,6 +1899,7 @@ static void SelectPresent() {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, FALSE);
     EnableWindow(g_hBtnEdit, FALSE);
+    EnableWindow(g_hBtnFab, FALSE);
 }
 
 static void SelectProfile(const std::wstring& name) {
@@ -1145,60 +1913,31 @@ static void SelectProfile(const std::wstring& name) {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, loadable);
     EnableWindow(g_hBtnEdit, TRUE);
+    EnableWindow(g_hBtnFab, TRUE);
 }
 
-// --- Menu bar creation ---
+// --- Header popup (the former menu bar's commands) ---
+// There is no menu bar: the window opens with its content. The
+// commands the menu bar held live behind the header's gear button
+// as a popup, under their existing command ids.
 
-static void CreateMenuBar(HWND hwnd) {
-    g_hMenuBar = CreateMenu();
-
-    // Save New (direct action, not dropdown)
-    AppendMenuW(g_hMenuBar, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save New");
-
-    // Advanced (dropdown)
-    HMENU hAdv = CreatePopupMenu();
-    AppendMenuW(hAdv, MF_STRING, IDM_ADV_GENERATE, L"Generate individual exe");
-    AppendMenuW(hAdv, MF_STRING, IDM_ADV_OPEN_BIN, L"Open bin folder");
-    AppendMenuW(hAdv, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hAdv, MF_STRING, IDM_ADV_HISTORY, L"History");
-    AppendMenuW(g_hMenuBar, MF_POPUP, (UINT_PTR)hAdv, L"Advanced");
-
-    SetMenu(hwnd, g_hMenuBar);
+static void ShowHeaderPopup(HWND hwnd) {
+    RECT rc;
+    GetWindowRect(g_hBtnAdv, &rc);
+    HMENU hPopup = CreatePopupMenu();
+    AppendMenuW(hPopup, MF_STRING, IDC_BTN_REFRESH, L"Refresh");
+    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hPopup, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save New");
+    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hPopup, MF_STRING, IDM_ADV_GENERATE, L"Generate individual exe");
+    AppendMenuW(hPopup, MF_STRING, IDM_ADV_OPEN_BIN, L"Open bin folder");
+    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hPopup, MF_STRING, IDM_ADV_HISTORY, L"History");
+    TrackPopupMenu(hPopup, TPM_RIGHTALIGN | TPM_TOPALIGN, rc.right, rc.bottom, 0, hwnd, NULL);
+    DestroyMenu(hPopup);
 }
 
 // --- Status bar window proc ---
-
-static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-
-        const auto& colors = ThemeGetColors();
-        FillRect(hdc, &rc, ThemeGetStatusBgBrush());
-
-        HPEN hPen = CreatePen(PS_SOLID, 1, colors.statusBorder);
-        HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
-        MoveToEx(hdc, 0, 0, NULL);
-        LineTo(hdc, rc.right, 0);
-        SelectObject(hdc, hOldPen);
-        DeleteObject(hPen);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.statusText);
-        SelectObject(hdc, g_hFont);
-        rc.left += Dpi(12);
-        rc.top += Dpi(4);
-        DrawTextW(hdc, g_statusText.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
 
 // --- Layout visualization ---
 
@@ -1207,22 +1946,28 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     GetClientRect(hwnd, &rc);
 
     const auto& colors = ThemeGetColors();
-    FillRect(hdc, &rc, ThemeGetBgBrush());
-
-    HPEN hBorder = CreatePen(PS_SOLID, 1, colors.border);
-    HPEN hOldPen = (HPEN)SelectObject(hdc, hBorder);
-    HBRUSH hOldBrush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    Rectangle(hdc, 0, 0, rc.right, rc.bottom);
-    SelectObject(hdc, hOldBrush);
-    SelectObject(hdc, hOldPen);
-    DeleteObject(hBorder);
+    // The pane is a slice of the stage: it paints the same
+    // diagonal gradient as the main window, mapped to main-window
+    // coordinates, so the screens float on one continuous ground.
+    ID2D1RenderTarget* rt = D2DBegin(hdc, rc);
+    if (!rt) return;
+    {
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        POINT origin = { wr.left, wr.top };
+        if (g_hMainWnd) MapWindowPoints(NULL, g_hMainWnd, &origin, 1);
+        RECT mrc = {};
+        if (g_hMainWnd) GetClientRect(g_hMainWnd, &mrc);
+        D2DFillStage(rt, rc, origin.x, origin.y,
+                     mrc.right - mrc.left, mrc.bottom - mrc.top);
+    }
 
     if (g_currentDisplays.empty()) {
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colors.textDim);
-        SelectObject(hdc, g_hFont);
-        RECT textRc = rc;
-        DrawTextW(hdc, L"No display information", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(14),
+            DWRITE_FONT_WEIGHT_NORMAL);
+        D2DDrawText(rt, L"No display information", rc, fmt, colors.textDim);
+        if (fmt) fmt->Release();
+        D2DEnd();
         return;
     }
 
@@ -1235,7 +1980,10 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     }
     LONG totalW = maxX - minX;
     LONG totalH = maxY - minY;
-    if (totalW == 0 || totalH == 0) return;
+    if (totalW == 0 || totalH == 0) {
+        D2DEnd();
+        return;
+    }
 
     int pad = Dpi(20);
     int drawW = rc.right - pad * 2;
@@ -1267,12 +2015,14 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
-        DrawMonitorTile(hdc, boxRc, index, d.friendlyName, d.width, d.height,
+        D2DShadow(rt, boxRc, (float)Dpi(7));
+        DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
-                        Dpi(2), false, isPrimary, colors.text, colors.textDim);
+                        0, false, isPrimary, colors.text, colors.textDim);
         index++;
     }
+    D2DEnd();
 }
 
 static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1653,7 +2403,8 @@ static void DoOverwrite(HWND hwnd) {
             HistorySaveSnapshot(g_selectedProfile, HistoryAction::Overwrite, data);
         }
         int r = SaveProfile(g_selectedProfile);
-        SetStatus(r == 0 ? L"Saved: " + g_selectedProfile : L"Save failed");
+        if (r != 0) ReportError(L"Save failed");
+        else SetStatus(L"Saved: " + g_selectedProfile);
         if (r == 0) {
             SelectProfile(g_selectedProfile);
         }
@@ -1673,14 +2424,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // class registration.
         CreateFonts();
         ThemeApplyDarkTitleBar(hwnd);
+        {   // The window has no caption (see WM_NCCALCSIZE); keep
+            // the drop shadow a framed window would have.
+            MARGINS m = { 1, 1, 1, 1 };
+            DwmExtendFrameIntoClientArea(hwnd, &m);
+        }
         HistoryInit();
 
-        CreateMenuBar(hwnd);
+        // Header: the app title (painted in WM_PAINT, not a
+        // control), a gear button holding the former menu bar's
+        // commands, and the window controls - the caption is gone,
+        // so they live in the header row. No menu bar, and no
+        // section captions anywhere.
+        g_hBtnAdv = CreateIconBtn(hwnd, L"", IDC_BTN_ADV, 0, 0, 30, 28);
+        g_hBtnMin = CreateIconBtn(hwnd, L"", IDC_BTN_MIN, 0, 0, 30, 28);
+        g_hBtnMax = CreateIconBtn(hwnd, L"", IDC_BTN_MAX, 0, 0, 30, 28);
+        g_hBtnClose = CreateIconBtn(hwnd, L"", IDC_BTN_CLOSE, 0, 0, 30, 28);
 
         // Create all controls at dummy position; WM_SIZE will layout them
-        g_hLblProfiles = CreateBoldLabel(hwnd, L"Profiles:", 0, 0, 100, 20);
-        g_hProfileList = CreateListBox(hwnd, IDC_LIST_PROFILES, 0, 0, 100, 100);
-        g_hBtnRefresh = CreateBtn(hwnd, L"Refresh", IDC_BTN_REFRESH, 0, 0, 80, 26);
+        g_hProfileList = CreateWindowExW(0, L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWVARIABLE |
+            LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+            0, 0, 100, 100, hwnd, (HMENU)(intptr_t)IDC_LIST_PROFILES, g_hInst, NULL);
+        SetFont(g_hProfileList);
 
         // Tab switch for small windows (layout / details take turns
         // in the same area); created before the two panes so they
@@ -1698,29 +2464,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SendMessageW(g_hTab, TCM_INSERTITEMW, 1, (LPARAM)&ti);
         }
 
-        g_hLblLayout = CreateBoldLabel(hwnd, L"Monitor Layout:", 0, 0, 100, 20);
         g_hLayout = CreateWindowExW(0, L"DisplayMenuLayout", L"",
-            WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, hwnd, (HMENU)IDC_LAYOUT, g_hInst, NULL);
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 100, 100, hwnd, (HMENU)IDC_LAYOUT, g_hInst, NULL);
 
-        g_hLblDetails = CreateBoldLabel(hwnd, L"Details:", 0, 0, 100, 20);
-        g_hEditProfileName = CreateEdit(hwnd, IDC_EDIT_PROFILE_NAME, 0, 0, 100, 26);
-        g_hBtnSave = CreateBtn(hwnd, L"Save", IDC_BTN_SAVE, 0, 0, 60, 26);
-        g_hBtnLoad = CreateBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
-        g_hBtnEdit = CreateWindowExW(0, L"BUTTON", L"Edit ▼",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-            0, 0, 65, 26, hwnd, (HMENU)(intptr_t)IDC_BTN_EDIT, g_hInst, NULL);
-        SetFont(g_hBtnEdit);
+        // The name field is borderless; the main window paints a
+        // rounded frame around it (see WM_PAINT).
+        g_hEditProfileName = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+            0, 0, 100, 26, hwnd, (HMENU)(intptr_t)IDC_EDIT_PROFILE_NAME, g_hInst, NULL);
+        SetFont(g_hEditProfileName);
+        // Text padding inside the pill frame.
+        SendMessageW(g_hEditProfileName, EM_SETMARGINS,
+                     EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(Dpi(10), Dpi(6)));
+        g_hBtnSave = CreateIconBtn(hwnd, L"Save", IDC_BTN_SAVE, 0, 0, 60, 26);
+        g_hBtnLoad = CreateIconBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
+        g_hBtnEdit = CreateIconBtn(hwnd, L"Edit", IDC_BTN_EDIT, 0, 0, 65, 26);
 
         g_hDetailsList = CreateDetailsList(hwnd, IDC_DETAILS_LIST, 0, 0, 100, 100);
 
-        g_hStatus = CreateWindowExW(0, L"DisplayMenuStatus", L"Ready",
-            WS_CHILD | WS_VISIBLE, 0, 0, 100, 28, hwnd, (HMENU)IDC_STATUS_TEXT, g_hInst, NULL);
-        SetFont(g_hStatus);
+        // The layout editor's FAB: created last so it floats
+        // above the layout pane (positioned in WM_SIZE at the
+        // pane's bottom-right corner).
+        g_hBtnFab = CreateIconBtn(hwnd, L"", IDC_BTN_FAB, 0, 0, 48, 48);
 
         // Initialize present state and profile list
         RefreshPresent();
         RefreshProfileList();
         SelectPresent();
+        SetIdleStatus();
 
         // Trigger initial layout
         RECT rc;
@@ -1732,6 +2504,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DpiUpdate(wParam);
         CreateFonts();
         ReapplyFonts();
+        // Remeasure the profile rows at the new DPI here, not only
+        // via the WM_SIZE the suggested rect usually triggers: if
+        // the size happens not to change, no WM_SIZE follows.
+        UpdateCardHeights();
+        if (g_hEditProfileName)
+            SendMessageW(g_hEditProfileName, EM_SETMARGINS,
+                         EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                         MAKELPARAM(Dpi(10), Dpi(6)));
         // Resize window using suggested rect
         RECT* rc = (RECT*)lParam;
         SetWindowPos(hwnd, NULL, rc->left, rc->top,
@@ -1742,6 +2522,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE: {
         RefreshPresent();
         RefreshProfileList();
+        SetIdleStatus();
         break;
     }
     case WM_SETTINGCHANGE: {
@@ -1764,10 +2545,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetTextColor(hdc, colors.text);
         return (LRESULT)ThemeGetBgBrush();
     }
-    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.controlBg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetControlBgBrush();
+    }
     case WM_CTLCOLORLISTBOX: {
         HDC hdc = (HDC)wParam;
         const auto& colors = ThemeGetColors();
+        if ((HWND)lParam == g_hProfileList) {
+            // The profile rail is one glass surface.
+            SetBkColor(hdc, colors.glass);
+            SetTextColor(hdc, colors.text);
+            return (LRESULT)ThemeGetGlassBrush();
+        }
         SetBkColor(hdc, colors.controlBg);
         SetTextColor(hdc, colors.text);
         return (LRESULT)ThemeGetControlBgBrush();
@@ -1778,6 +2571,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, ThemeGetBgBrush());
         return 1;
+    }
+    case WM_NCCALCSIZE: {
+        // Borderless: the client area takes the caption's place.
+        // The client rect is computed from the proposed window
+        // rect directly: inset by the sizing frame on the sides
+        // and bottom (and on top only when maximized, where the
+        // window overhangs the screen by the frame); the top of
+        // the client is the window's top edge, and the header row
+        // inside it carries the title and window controls.
+        int fx = GetSystemMetrics(SM_CXSIZEFRAME) +
+                 GetSystemMetrics(SM_CXPADDEDBORDER);
+        int fy = GetSystemMetrics(SM_CYSIZEFRAME) +
+                 GetSystemMetrics(SM_CXPADDEDBORDER);
+        // At creation the message arrives with wParam FALSE and a
+        // plain RECT; on later resizes it carries NCCALCSIZE_PARAMS.
+        // Both get the same insets.
+        RECT* rc = wParam ? &((NCCALCSIZE_PARAMS*)lParam)->rgrc[0]
+                          : (RECT*)lParam;
+        rc->left += fx;
+        rc->right -= fx;
+        rc->bottom -= fy;
+        if (IsZoomed(hwnd)) rc->top += fy;
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        // The top frame strip resizes, the rest of the header row
+        // drags the window - together they replace the caption.
+        LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
+        if (r == HTCLIENT && !IsZoomed(hwnd)) {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            int fy = GetSystemMetrics(SM_CYSIZEFRAME) +
+                     GetSystemMetrics(SM_CXPADDEDBORDER);
+            if (pt.y >= 0 && pt.y < fy) return HTTOP;
+            if (pt.y >= 0 && pt.y < Dpi(40)) return HTCAPTION;
+        }
+        return r;
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
@@ -1793,105 +2623,117 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int H = HIWORD(lParam);
         if (W <= 0 || H <= 0) return 0;
 
-        const int PAD = Dpi(12);
-        const int LEFT_W = Dpi(180);
-        const int LABEL_H = Dpi(18);
+        const int PAD = Dpi(14);
         const int GAP = Dpi(6);
-        const int STATUS_H = Dpi(26);
-        const int BTN_H = Dpi(26);
-        const int REFRESH_H = Dpi(26);
+        const int BTN_H = Dpi(34);
+        const int TOOL_H = Dpi(52);
 
-        int rightX = LEFT_W + PAD * 2;
+        // Composition, as in the chosen design: a header bar
+        // across the top with the title and the window controls;
+        // a compact floating glass card on the left holding the
+        // profiles, sized to its rows; the arrangement stage on
+        // the right; and a floating glass toolbar pill along the
+        // bottom holding the name field and the buttons.
+        // The rail takes a share of the window, not a fixed
+        // slice: a fixed 208px at the default size left the
+        // stage cramped. 23% of the client width, floored so
+        // the cards stay readable, capped at the original 208.
+        int RAIL_W = (int)(W * 0.23f);
+        if (RAIL_W < Dpi(148)) RAIL_W = Dpi(148);
+        if (RAIL_W > Dpi(208)) RAIL_W = Dpi(208);
+        const int HEADER_H = Dpi(46);
+        int contentY = HEADER_H + Dpi(12);
+        int contentBottom = H - Dpi(14);
+        int rightX = PAD + RAIL_W + Dpi(16);
         int rightW = W - rightX - PAD;
         if (rightW < Dpi(200)) rightW = Dpi(200);
+        (void)TOOL_H;
 
-        int contentBottom = H - STATUS_H;
+        // === Header bar and its controls ===
+        g_headerRect = { 0, 0, W, HEADER_H };
+        int capW = Dpi(38), capH = Dpi(30), capGap = Dpi(4);
+        int capY = (HEADER_H - capH) / 2;
+        int closeX = W - PAD - capW;
+        MoveWindow(g_hBtnClose, closeX, capY, capW, capH, TRUE);
+        MoveWindow(g_hBtnMax, closeX - capGap - capW, capY, capW, capH, TRUE);
+        MoveWindow(g_hBtnMin, closeX - 2 * (capGap + capW), capY, capW, capH, TRUE);
+        MoveWindow(g_hBtnAdv, closeX - 2 * (capGap + capW) - Dpi(8) - Dpi(32),
+                   (HEADER_H - Dpi(28)) / 2, Dpi(32), Dpi(28), TRUE);
+        SetRoundedRegion(g_hBtnClose, capW, capH, Dpi(8));
+        SetRoundedRegion(g_hBtnMax, capW, capH, Dpi(8));
+        SetRoundedRegion(g_hBtnMin, capW, capH, Dpi(8));
+        SetRoundedRegion(g_hBtnAdv, Dpi(32), Dpi(28), Dpi(8));
+        InvalidateRect(g_hBtnMax, NULL, TRUE);  // maximize/restore glyph
 
-        // === Left pane ===
-        int lblY = PAD;
-        MoveWindow(g_hLblProfiles, PAD, lblY, LEFT_W, LABEL_H, TRUE);
+        // === The profile card: a compact floating glass card, ===
+        // sized to its rows (fixed-height rows; the card scrolls
+        // internally only when the profiles outgrow the window).
+        int railTop = contentY + Dpi(18);
+        int pillH = Dpi(52);
+        int pillY = contentBottom - pillH;
+        // Normalise the row heights first: the card is sized
+        // from g_cardItemHeight, which starts at a larger
+        // creation-time value - sizing from that would leave the
+        // card believing it overflows, with a scrollbar showing.
+        UpdateCardHeights();
+        int count = (int)SendMessageW(g_hProfileList, LB_GETCOUNT, 0, 0);
+        if (count <= 0) count = 1;
+        int listH = count * g_cardItemHeight + Dpi(14);
+        int listMax = pillY - Dpi(14) - railTop;
+        if (listH > listMax) listH = listMax;
+        if (listH < Dpi(60)) listH = Dpi(60);
+        MoveWindow(g_hProfileList, PAD, railTop, RAIL_W, listH, TRUE);
+        SetRoundedRegion(g_hProfileList, RAIL_W, listH, Dpi(14));
+        g_railRect = { PAD, railTop, PAD + RAIL_W, railTop + listH };
 
-        int refreshY = contentBottom - PAD - REFRESH_H;
-        int listY = lblY + LABEL_H + GAP;
-        int listH = refreshY - listY - GAP;
-        if (listH < Dpi(50)) listH = Dpi(50);
-        MoveWindow(g_hProfileList, PAD, listY, LEFT_W, listH, TRUE);
-        MoveWindow(g_hBtnRefresh, PAD, refreshY, LEFT_W, REFRESH_H, TRUE);
-
-        // === Right pane ===
-        // Layout section (upper)
-        MoveWindow(g_hLblLayout, rightX, PAD, rightW, LABEL_H, TRUE);
-
-        int layoutY = PAD + LABEL_H + GAP;
-        int detailTextH = Dpi(84);
-        int controlsH = LABEL_H + GAP + BTN_H + GAP;
-        // Small window: the layout and the details table take turns
-        // in the same area behind a tab switch, each with the full
-        // area, instead of stacking and squeezing both. Larger
-        // windows stack them (layout takes the height, the table
-        // stays compact at the bottom).
-        bool tabbed = H < Dpi(560);
-        // In tabbed mode the tab's own header replaces the section
-        // label, so the area starts at the top padding.
-        int areaY = tabbed ? PAD : layoutY;
-        int stackH = contentBottom - areaY - controlsH - PAD * 2;
-        int ctrlRowY;
-        if (tabbed) {
-            ShowWindow(g_hLblLayout, SW_HIDE);
-            int tabH = stackH;
-            if (tabH < Dpi(120)) tabH = Dpi(120);
-            MoveWindow(g_hTab, rightX, areaY, rightW, tabH, TRUE);
-            ShowWindow(g_hTab, SW_SHOW);
-            RECT trc = { 0, 0, rightW, tabH };
-            SendMessageW(g_hTab, TCM_ADJUSTRECT, FALSE, (LPARAM)&trc);
-            int dx = rightX + trc.left, dy = areaY + trc.top;
-            int dw = trc.right - trc.left, dh = trc.bottom - trc.top;
-            int sel = (int)SendMessageW(g_hTab, TCM_GETCURSEL, 0, 0);
-            if (sel == 1) {
-                MoveWindow(g_hDetailsList, dx, dy, dw, dh, TRUE);
-                ShowWindow(g_hDetailsList, SW_SHOW);
-                ShowWindow(g_hLayout, SW_HIDE);
-            } else {
-                MoveWindow(g_hLayout, dx, dy, dw, dh, TRUE);
-                ShowWindow(g_hLayout, SW_SHOW);
-                ShowWindow(g_hDetailsList, SW_HIDE);
-            }
-            ctrlRowY = areaY + tabH + PAD;
-        } else {
-            ShowWindow(g_hLblLayout, SW_SHOW);
-            ShowWindow(g_hTab, SW_HIDE);
-            ShowWindow(g_hLayout, SW_SHOW);
-            ShowWindow(g_hDetailsList, SW_SHOW);
-            int layoutH = stackH - detailTextH;
-            if (layoutH < Dpi(80)) layoutH = Dpi(80);
-            MoveWindow(g_hLayout, rightX, layoutY, rightW, layoutH, TRUE);
-            ctrlRowY = layoutY + layoutH + PAD;
+        // === Stage: the arrangement, above the toolbar pill. ===
+        g_detailRect = {};
+        ShowWindow(g_hTab, SW_HIDE);
+        ShowWindow(g_hDetailsList, SW_HIDE);
+        ShowWindow(g_hLayout, SW_SHOW);
+        int layoutH = pillY - Dpi(12) - contentY;
+        if (layoutH < Dpi(80)) layoutH = Dpi(80);
+        MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
+        // The FAB floats at the layout pane's bottom-right
+        // corner - the layout editor lives on the layout, not
+        // inside a menu.
+        {
+            int fabSize = Dpi(48);
+            MoveWindow(g_hBtnFab, rightX + rightW - fabSize - Dpi(14),
+                       contentY + layoutH - fabSize - Dpi(14),
+                       fabSize, fabSize, TRUE);
+            SetRoundedRegion(g_hBtnFab, fabSize, fabSize, Dpi(24));
+            BringWindowToTop(g_hBtnFab);
         }
 
-        // Controls row: "Details:" | [name input] | [Save] [Load] [Edit]
-        int lblW = Dpi(55);
-        MoveWindow(g_hLblDetails, rightX, ctrlRowY + Dpi(4), lblW, LABEL_H, TRUE);
-
-        int btnW1 = Dpi(60);
-        int btnW2 = Dpi(65);
-        int btnGap = Dpi(4);
+        // === The toolbar pill along the bottom: the name ===
+        // field, then Save / Load / Edit ending at the pill's
+        // right end. No status slot: the buttons' own enabled
+        // states carry the state. Floating on the ground with
+        // the panel's shadow and glass (WM_PAINT).
+        int pillX = PAD - Dpi(2);
+        int pillRight = W - PAD + Dpi(2);
+        g_panelRect = { pillX, pillY - Dpi(5), pillRight, pillY + pillH + Dpi(5) };
+        int btnRowY = pillY + (pillH - BTN_H) / 2;
+        int btnGap = Dpi(6);
+        int btnW1 = Dpi(72);
+        int btnW2 = Dpi(80);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
-        int inputX = rightX + lblW + GAP;
-        int buttonsX = rightX + rightW - buttonsW;
-        int inputW = buttonsX - inputX - GAP;
-        if (inputW < Dpi(80)) inputW = Dpi(80);
+        int buttonsX = pillRight - Dpi(12) - buttonsW;
+        int fieldX = pillX + Dpi(12);
+        int fieldW = buttonsX - btnGap - fieldX;
+        if (fieldW < Dpi(60)) fieldW = Dpi(60);
+        MoveWindow(g_hEditProfileName, fieldX, btnRowY, fieldW, BTN_H, TRUE);
+        SetRoundedRegion(g_hEditProfileName, fieldW, BTN_H, Dpi(10));
+        MoveWindow(g_hBtnSave, buttonsX, btnRowY, btnW1, BTN_H, TRUE);
+        MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, btnRowY, btnW1, BTN_H, TRUE);
+        MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, btnRowY, btnW2, BTN_H, TRUE);
+        SetRoundedRegion(g_hBtnSave, btnW1, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnLoad, btnW1, BTN_H, Dpi(10));
+        SetRoundedRegion(g_hBtnEdit, btnW2, BTN_H, Dpi(10));
 
-        MoveWindow(g_hEditProfileName, inputX, ctrlRowY, inputW, BTN_H, TRUE);
-        MoveWindow(g_hBtnSave, buttonsX, ctrlRowY, btnW1, BTN_H, TRUE);
-        MoveWindow(g_hBtnLoad, buttonsX + btnW1 + btnGap, ctrlRowY, btnW1, BTN_H, TRUE);
-        MoveWindow(g_hBtnEdit, buttonsX + 2 * btnW1 + 2 * btnGap, ctrlRowY, btnW2, BTN_H, TRUE);
+        UpdateCardHeights();
 
-        // Details list, stacked mode only (in tabbed mode it lives
-        // inside the tab and was positioned above)
-        if (!tabbed) {
-            int detailY = ctrlRowY + BTN_H + GAP;
-            MoveWindow(g_hDetailsList, rightX, detailY, rightW, detailTextH, TRUE);
-        }
         if (g_hDetailsList) {
             // Reapply every column width at the current DPI (this
             // runs on WM_DPICHANGED too, via the re-layout): the
@@ -1907,9 +2749,98 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ListView_SetColumnWidth(g_hDetailsList, 1, nameW);
         }
 
-        // Status bar
-        MoveWindow(g_hStatus, 0, H - STATUS_H, W, STATUS_H, TRUE);
         return 0;
+    }
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+        if (mis->CtlID == IDC_LIST_PROFILES) {
+            mis->itemHeight = g_cardItemHeight;
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
+        if (dis->CtlID == IDC_LIST_PROFILES) {
+            DrawProfileCard(dis);
+            return TRUE;
+        }
+        if (dis->CtlType == ODT_BUTTON) {
+            DrawIconButton(dis);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_PAINT: {
+        // Default painting first, then the overlays, all through
+        // Direct2D: the stage gradient over the whole window, the
+        // shadows under the floating glass surfaces (the rail, the
+        // details bar, the toolbar - the surfaces themselves are
+        // child windows or are painted here), and the name field's
+        // frame (the edit itself is borderless; its outline is
+        // drawn around it here, accent while it has focus). There
+        // is no in-window title: a lone "Display" in the corner
+        // named nothing and labelled nothing. Child windows paint
+        // over all of it.
+        LRESULT r = DefWindowProcW(hwnd, msg, wParam, lParam);
+        HDC hdc = GetDC(hwnd);
+        const auto& colors = ThemeGetColors();
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
+            D2DFillStage(rt, crc, 0, 0, crc.right, crc.bottom);
+            // The header bar: a defined strip across the top that
+            // the window controls sit on, not bare gradient. It
+            // carries the window's title at its left - the full
+            // product name, the way a title bar does.
+            if (g_headerRect.right > g_headerRect.left) {
+                D2DFillRectC(rt, g_headerRect, colors.glass, 0.62f);
+                RECT edge = { g_headerRect.left, g_headerRect.bottom - 1,
+                              g_headerRect.right, g_headerRect.bottom };
+                D2DFillRectC(rt, edge,
+                    BlendColor(colors.controlBorder, colors.glass, 0.5));
+                int textH = Dpi(24);
+                int textY = (g_headerRect.bottom - textH) / 2;
+                IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(15),
+                    DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+                RECT iconRc = { Dpi(14), textY, Dpi(14) + Dpi(24),
+                                textY + textH };
+                D2DDrawText(rt, L"\uE7F4", iconRc, iconFmt, colors.accent,
+                            DWRITE_TEXT_ALIGNMENT_LEADING);
+                if (iconFmt) iconFmt->Release();
+                IDWriteTextFormat* titleFmt = D2DTextFormat((float)Dpi(15),
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    L"Segoe UI Variable Display");
+                RECT titleRc = { Dpi(14) + Dpi(28), textY,
+                                 g_headerRect.right - Dpi(200),
+                                 textY + textH };
+                D2DDrawText(rt, L"Display Toggle", titleRc, titleFmt,
+                            colors.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                if (titleFmt) titleFmt->Release();
+            }
+            if (g_railRect.right > g_railRect.left)
+                D2DShadow(rt, g_railRect, (float)Dpi(14));
+            if (g_detailRect.right > g_detailRect.left)
+                D2DShadow(rt, g_detailRect, (float)Dpi(12));
+            if (g_panelRect.right > g_panelRect.left) {
+                D2DShadow(rt, g_panelRect, (float)Dpi(16));
+                D2DFillRounded(rt, g_panelRect, (float)Dpi(16), colors.glass);
+                D2DStrokeRounded(rt, g_panelRect, (float)Dpi(16),
+                    BlendColor(colors.controlBorder, colors.glass, 0.5), 1.0f);
+            }
+            if (g_hEditProfileName && IsWindowVisible(g_hEditProfileName)) {
+                RECT erc;
+                GetWindowRect(g_hEditProfileName, &erc);
+                MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
+                InflateRect(&erc, Dpi(2), Dpi(2));
+                D2DStrokeRounded(rt, erc, (float)Dpi(12),
+                    g_nameEditFocused ? colors.accent : colors.controlBorder,
+                    1.0f);
+            }
+            D2DEnd();
+        }
+        ReleaseDC(hwnd, hdc);
+        return r;
     }
     case WM_NOTIFY: {
         NMHDR* hdr = (NMHDR*)lParam;
@@ -2009,6 +2940,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
+        // --- Layout FAB: opens the layout editor directly ---
+        case IDC_BTN_FAB: {
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDM_EDIT_LAYOUT, 0), 0);
+            return 0;
+        }
         // --- Edit button (dropdown) ---
         case IDC_BTN_EDIT: {
             if (g_isPresentSelected) return 0;
@@ -2016,7 +2952,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetWindowRect(g_hBtnEdit, &rc);
             POINT pt = { rc.left, rc.bottom };
             HMENU hPopup = CreatePopupMenu();
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_LAYOUT, L"Edit Layout");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_OVERWRITE, L"Overwrite Layout");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_COPY, L"Copy...");
             AppendMenuW(hPopup, MF_STRING, IDM_EDIT_RENAME, L"Rename...");
@@ -2027,6 +2962,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DestroyMenu(hPopup);
             return 0;
         }
+        // --- Header gear: the former menu bar's commands ---
+        case IDC_BTN_ADV: {
+            ShowHeaderPopup(hwnd);
+            return 0;
+        }
+        // --- Header window controls (the caption is gone) ---
+        case IDC_BTN_MIN: {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return 0;
+        }
+        case IDC_BTN_MAX: {
+            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        }
+        case IDC_BTN_CLOSE: {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        // --- Name field focus (for its painted frame) ---
+        case IDC_EDIT_PROFILE_NAME: {
+            if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS) {
+                g_nameEditFocused = (HIWORD(wParam) == EN_SETFOCUS);
+                RECT erc;
+                GetWindowRect(g_hEditProfileName, &erc);
+                MapWindowPoints(NULL, hwnd, (POINT*)&erc, 2);
+                InflateRect(&erc, Dpi(3), Dpi(3));
+                InvalidateRect(hwnd, &erc, TRUE);
+            }
+            return 0;
+        }
         // --- Refresh button ---
         case IDC_BTN_REFRESH: {
             RefreshPresent();
@@ -2034,7 +2999,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_isPresentSelected) {
                 SelectPresent();
             }
-            SetStatus(L"Refreshed current display info");
+            SetIdleStatus();
             return 0;
         }
         // --- Edit: Edit Layout ---
@@ -2137,7 +3102,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, es);
             if (!hEditor) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hEditor, SW_SHOW);
@@ -2155,7 +3120,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             int r = LoadProfile(g_selectedProfile);
-            SetStatus(r == 0 ? L"Loaded (ignoring display name): " + g_selectedProfile : L"Load failed");
+            if (r != 0) ReportError(L"Load failed");
+            else SetStatus(L"Loaded (ignoring display name): " + g_selectedProfile);
             if (r == 0) {
                 RefreshPresent();
                 RefreshProfileList();
@@ -2175,7 +3141,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, &params);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -2201,7 +3167,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, &copyParams);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -2227,7 +3193,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, &renameParams);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -2251,7 +3217,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     RefreshProfileList();
                     SelectPresent();
                 } else {
-                    SetStatus(L"Delete failed");
+                    ReportError(L"Delete failed");
                 }
             }
             return 0;
@@ -2260,7 +3226,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case IDM_ADV_GENERATE:
             if (MessageBoxW(hwnd, L"Generate launchers?", L"Confirm", MB_YESNO) == IDYES) {
                 int r = GenerateLaunchers();
-                SetStatus(r == 0 ? L"Launchers generated" : L"Generation failed");
+                if (r != 0) ReportError(L"Generation failed");
+                else SetStatus(L"Launchers generated");
             }
             return 0;
         // --- Advanced: Open bin ---
@@ -2279,7 +3246,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_hMainWnd, NULL, g_hInst, NULL);
             if (!hDlg) {
                 EnableWindow(g_hMainWnd, TRUE);
-                SetStatus(L"Failed to open the window.");
+                ReportError(L"Failed to open the window.");
                 return 0;
             }
             ShowWindow(hDlg, SW_SHOW);
@@ -2417,16 +3384,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcHist.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcHist);
 
-    // Status bar class
-    WNDCLASSEXW wcStatus = {};
-    wcStatus.cbSize = sizeof(wcStatus);
-    wcStatus.lpfnWndProc = StatusProc;
-    wcStatus.hInstance = hInstance;
-    wcStatus.lpszClassName = L"DisplayMenuStatus";
-    wcStatus.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wcStatus.hbrBackground = ThemeGetStatusBgBrush();
-    RegisterClassExW(&wcStatus);
-
     // Layout visualization class
     WNDCLASSEXW wcLayout = {};
     wcLayout.cbSize = sizeof(wcLayout);
@@ -2452,7 +3409,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     HWND hwnd = CreateWindowExW(
         0, L"DisplayMenuClass", L"Display Toggle",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, Dpi(700), Dpi(480),
         NULL, NULL, hInstance, NULL
     );
@@ -2460,6 +3417,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // Set icon for taskbar / Alt-Tab
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_hIconApp);
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hIconSm);
+
+    // Apply the borderless frame (WM_NCCALCSIZE) from the start.
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);

@@ -17,5 +17,6 @@ HFONT DpiCreateFont(int basePointSize, int weight) {
     int scaledHeight = -(int)(basePointSize * g_dpiScale);
     return CreateFontW(scaledHeight, 0, 0, 0, weight, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+        L"Segoe UI Variable Text");
 }
