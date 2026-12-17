@@ -1,5 +1,10 @@
 # Microsoft Store Publishing Guide
 
+> For distribution *without* the Store (sideloaded MSIX with automatic
+> updates via `.appinstaller`), see
+> [sideload-update.md](sideload-update.md). This guide covers the
+> Store route only.
+
 ## Prerequisites
 
 1. **Python** - Required for MSIX packaging (fallback when MakeAppx.exe unavailable)
