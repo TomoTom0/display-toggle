@@ -12,4 +12,6 @@ $CXX $FLAGS -o tmp/linux-tests/test_profile_match tests/test_profile_match.cpp s
 tmp/linux-tests/test_profile_match
 $CXX $FLAGS -o tmp/linux-tests/test_coord_fixes tests/test_coord_fixes.cpp src/coord_util.cpp
 tmp/linux-tests/test_coord_fixes
+$CXX $FLAGS -o tmp/linux-tests/test_update_logic tests/test_update_logic.cpp
+tmp/linux-tests/test_update_logic
 echo "All Linux tests passed."

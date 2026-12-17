@@ -4,11 +4,11 @@ run = "cmd.exe /c 'if not exist dist mkdir dist && g++ -std=c++17 -Wall -Wextra 
 
 [tasks.build-menu]
 description = "Build display_menu.exe (GUI)"
-run = "cmd.exe /c 'if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -ld2d1 -ldwrite -static -mwindows'"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -fcoroutines -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI -Ithird_party/cppwinrt/include src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp src/app_update.cpp tmp/resources.res -luser32 -lole32 -loleaut32 -lcomctl32 -ldwmapi -ld2d1 -ldwrite -lshell32 -lwindowsapp -lruntimeobject -static -mwindows'"
 
 [tasks.build-all]
 description = "Build all executables"
-run = "cmd.exe /c 'if not exist dist mkdir dist && g++ -std=c++17 -Wall -Wextra -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp tmp/resources.res -luser32 -lole32 -lcomctl32 -ldwmapi -ld2d1 -ldwrite -static -mwindows'"
+run = "cmd.exe /c 'if not exist dist mkdir dist && g++ -std=c++17 -Wall -Wextra -o dist/display_toggle.exe src/display_toggle.cpp src/coord_util.cpp -luser32 -lole32 -static && if not exist tmp mkdir tmp && windres src/resources.rc -O coff -o tmp/resources.res && if not exist bin mkdir bin && g++ -std=c++17 -fcoroutines -Wall -Wextra -o bin/display_menu.exe -DBUILD_GUI -Ithird_party/cppwinrt/include src/display_menu.cpp src/display_toggle.cpp src/coord_util.cpp src/history.cpp src/dpi.cpp src/theme.cpp src/app_update.cpp tmp/resources.res -luser32 -lole32 -loleaut32 -lcomctl32 -ldwmapi -ld2d1 -ldwrite -lshell32 -lwindowsapp -lruntimeobject -static -mwindows'"
 
 [tasks.list]
 description = "List active displays"
@@ -36,7 +36,7 @@ run = "cmd.exe /c 'dist/display_toggle.exe generate'"
 
 [tasks.test]
 description = "Build and run all unit tests"
-run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -std=c++17 -Wall -Wextra -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_profile_match.exe tests/test_profile_match.cpp src/coord_util.cpp && tmp\\test_profile_match.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_theme.exe tests/test_theme.cpp src/theme.cpp -lgdi32 -ldwmapi -ladvapi32 && tmp\\test_theme.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_dpi.exe tests/test_dpi.cpp src/dpi.cpp -lgdi32 && tmp\\test_dpi.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_coord_fixes.exe tests/test_coord_fixes.cpp src/coord_util.cpp && tmp\\test_coord_fixes.exe'"
+run = "cmd.exe /c 'if not exist tmp mkdir tmp && g++ -std=c++17 -Wall -Wextra -o tmp/test_coord_util.exe tests/test_coord_util.cpp src/coord_util.cpp && tmp\\test_coord_util.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_profile_match.exe tests/test_profile_match.cpp src/coord_util.cpp && tmp\\test_profile_match.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_theme.exe tests/test_theme.cpp src/theme.cpp -lgdi32 -ldwmapi -ladvapi32 && tmp\\test_theme.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_dpi.exe tests/test_dpi.cpp src/dpi.cpp -lgdi32 && tmp\\test_dpi.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_coord_fixes.exe tests/test_coord_fixes.cpp src/coord_util.cpp && tmp\\test_coord_fixes.exe && g++ -std=c++17 -Wall -Wextra -o tmp/test_update_logic.exe tests/test_update_logic.cpp && tmp\\test_update_logic.exe'"
 
 [tasks.generate-icons]
 description = "Generate placeholder icons for MSIX packaging (requires Pillow)"

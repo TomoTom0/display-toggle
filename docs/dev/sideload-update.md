@@ -13,9 +13,9 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
     （Name / Publisher / Version）と更新先 URI を記した XML。
     `packaging/make-appinstaller.py` が manifest から生成します
 - `.appinstaller` には `UpdateSettings` として「起動時に更新を確認
-  （`HoursBetweenUpdateChecks="0"`）」が入っています。更新の検出と
-  適用はアプリ本体ではなく Windows が行うため、アプリ側に更新
-  コードはありません
+  （`HoursBetweenUpdateChecks="0"`）」が入っています。この自動確認
+  は Windows（App Installer）が行います。これとは別に、アプリ内
+  から明示的に確認・適用する機能もあります（後述「アプリ内更新」）
 - **初回インストールは必ず `.appinstaller` から行います。**
   `.msix` を直接インストールしたパッケージは更新先が登録されず、
   自動更新されません
@@ -96,6 +96,56 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
    - 以後: アプリ起動時に自動で更新が確認され、新しい Release が
      出ていれば自動で更新されます
 
+## アプリ内更新
+
+自動確認（Windows 側）とは別に、アプリの中から更新を確認し、
+あればその場で適用できます。実装は `src/app_update.cpp` で、
+公式の App Installer API を使います。
+
+- **UI の入口**: ヘッダーの歯車メニュー →「Check for updates」。
+  ダイアログが開いて確認が始まり、結果が表示されます。更新が
+  ある場合は同じダイアログに「Update now」ボタンが出て、
+  それを押すのが適用の確定操作です（確認は2段階）。適用は
+  `PackageManager.RequestAddPackageByAppInstallerFileAsync` で
+  行い、App Installer の画面が引き継いで、完了後に新しい
+  バージョンが起動します
+- **確認だけの API**: `Package.CheckUpdateAvailabilityAsync()`。
+  `.appinstaller` 経由でインストールされたパッケージ専用で、
+  更新の有無（Available / Required / NoUpdates）を返します
+- **非対話トリガ**: スクリプトからは GUI と同じコードを通る
+  起動引数が使えます。
+
+  ```bat
+  display_menu.exe --update-check [--update-result <path>]
+  display_menu.exe --update-apply [--update-result <path>]
+  ```
+
+  - `--update-check`: 確認だけ行い、結果をファイルに書いて終了
+  - `--update-apply`: 確認し、更新があれば
+    `AddPackageByAppInstallerFileAsync`（ForceTargetAppShutdown）
+    で適用します。適用時は配置側がこのプロセスを終了させる
+    ため、結果ファイルは `phase=applying` のまま残ることが
+    あります。その場合の成否はインストール済みパッケージの
+    Version で判断します
+  - 結果ファイルは UTF-8 の `key=value` 形式（`state` /
+    `phase` / `currentVersion` / `appInstallerUri` / `applied` /
+    `hresult` / `message`）。既定の場所はデータディレクトリの
+    `update-result.txt` です
+  - 終了コード: 0 = 更新なし、または適用完了。1 = 確認・適用の
+    失敗、またはパッケージ版でない。2 = 更新があるが未適用
+    （確認のみの場合）
+- **パッケージ版でのみ有効**: exe を直接実行している場合
+  （パッケージ identity が無い、または `.appinstaller` 経由の
+  インストールでない）は、更新先が登録されていないため
+  利用できません。ダイアログではその旨が表示され、非対話
+  モードでは `state=NotPackaged` で終了コード 1 になります
+- 自分のアプリの更新なので、manifest への `packageManagement`
+  capability の追加は不要です（公式ドキュメントの記載どおり）
+- ビルド上の注意: WinRT 呼び出しには C++/WinRT ヘッダを
+  `third_party/cppwinrt` に同梱し、MinGW では
+  `-std=c++17 -fcoroutines` でコンパイルします（mise.toml の
+  build-menu / build-all）
+
 ## ローカルでの更新検証
 
 更新先 URI をローカルの HTTP サーバ等に差し替えて
@@ -114,13 +164,14 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 - **インストールが拒否される**: 署名証明書が信頼されていないか、
   証明書の Subject と manifest の Publisher が一致していない
   可能性があります
-- **エラー 0x80D05011（Msixvc から展開できない）**: パッケージの
-  URI が http(s) の場合、展開に Msixvc サポートが必要です。
-  `Get-AppxPackage -AllUsers` で `Microsoft.Msixvc` が無い環境では
-  リモート URI から展開できません（soyo で実測）。その場合は
-  パッケージ URI を到達可能なローカルパス／UNC に差し替えて
-  検証してください。通常の Windows 11 環境では App Installer と
-  ともに Msixvc が入っています
+- **エラー 0x80D05011（Msixvc から展開できない）**: soyo での
+  実測では、パッケージ URI がローカルの HTTP サーバだった
+  ときにだけ発生し、同一マシン・同一パッケージで GitHub の
+  HTTPS からは（Msixvc が無い状態のまま）インストールでき
+  ました。Msixvc は単体でインストールするパッケージでは
+  ありません（ログに出る `MsixvcStagingSession` は AppX 展開
+  エンジン内部の処理名）。このエラーが出たら、まず配信側
+  （HTTP サーバの応答・到達性）を疑ってください
 - `.appinstaller` のルート要素にある `Version="1.0.0.0"` は
   ファイル形式のバージョンであり、アプリのバージョンでは
   ありません。アプリのバージョンは `<MainPackage Version="...">`

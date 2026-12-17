@@ -16,6 +16,7 @@ Windows APIを必要としないロジックのテスト。`mise run test`で実
 | `tests/test_profile_match.cpp` | プロファイル表示の可用性判定、非アクティブディスプレイの解像度スキップ |
 | `tests/test_theme.cpp` | テーマカラー取得（ライト/ダーク）、設定変更検知、ブラシキャッシュ |
 | `tests/test_dpi.cpp` | DPIスケーリング計算、DpiUpdateのwParamパース |
+| `tests/test_update_logic.cpp` | 更新確認結果（PackageUpdateAvailability）の解釈、終了コード |
 
 ### 手動検証
 
@@ -38,3 +39,4 @@ Windows APIを必要としないロジックのテスト。`mise run test`で実
 - `ThemeGetColors`/`ThemeHandleSettingChange`のロジックを変更した場合
 - `Dpi()`のスケーリング計算を変更した場合
 - `DpiUpdate`のwParamパースを変更した場合
+- `update_logic`の結果解釈・終了コードを変更した場合

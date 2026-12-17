@@ -4,11 +4,15 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <string>
 #include <vector>
 #include <fstream>
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <thread>
+#include <cstdio>
 #include <cstdint>
 #include <cmath>
 #include "display_toggle_core.h"
@@ -16,6 +20,7 @@
 #include "coord_util.h"
 #include "dpi.h"
 #include "theme.h"
+#include "app_update.h"
 
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Comctl32.lib")
@@ -53,6 +58,7 @@
 #define IDM_ADV_GENERATE      2008
 #define IDM_ADV_OPEN_BIN      2009
 #define IDM_ADV_HISTORY       2010
+#define IDM_ADV_CHECK_UPDATE  2015
 
 // Editor IDs
 #define IDC_EDITOR_APPLY      5001
@@ -68,6 +74,12 @@
 #define IDC_HIST_LIST         4001
 #define IDC_HIST_PREVIEW      4002
 #define IDC_HIST_RESTORE      4003
+
+// Update dialog IDs and worker-thread completion messages
+#define IDC_UPDATE_TEXT       6001
+#define IDC_UPDATE_APPLY      6002
+#define WM_UPDATE_CHECK_DONE  (WM_APP + 41)
+#define WM_UPDATE_APPLY_DONE  (WM_APP + 42)
 
 static HINSTANCE g_hInst;
 static HWND g_hMainWnd;
@@ -2171,6 +2183,8 @@ static void ShowHeaderPopup(HWND hwnd) {
     AppendMenuW(hPopup, MF_STRING, IDM_ADV_OPEN_BIN, L"Open bin folder");
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hPopup, MF_STRING, IDM_ADV_HISTORY, L"History");
+    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hPopup, MF_STRING, IDM_ADV_CHECK_UPDATE, L"Check for updates");
     TrackPopupMenu(hPopup, TPM_RIGHTALIGN | TPM_TOPALIGN, rc.right, rc.bottom, 0, hwnd, NULL);
     DestroyMenu(hPopup);
 }
@@ -2622,6 +2636,133 @@ static LRESULT CALLBACK NameInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     case WM_DESTROY:
         EnableWindow(g_hMainWnd, TRUE);
         SetForegroundWindow(g_hMainWnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// --- Update dialog ---
+// Shows the result of an update check and, when an update exists,
+// offers the apply step as a second, explicit action in the same
+// dialog (no native confirm box). The check and the apply run on
+// worker threads; results come back as WM_UPDATE_*_DONE messages
+// carrying a heap-allocated AppUpdateResult.
+
+struct UpdateDialogState {
+    HWND hText = nullptr;
+    HWND hApply = nullptr;
+};
+
+static void StartUpdateCheck(HWND hDlg) {
+    std::thread([hDlg]() {
+        auto* r = new AppUpdateResult(CheckForAppUpdate());
+        if (!PostMessageW(hDlg, WM_UPDATE_CHECK_DONE, 0, (LPARAM)r)) delete r;
+    }).detach();
+}
+
+static void StartUpdateApply(HWND hDlg) {
+    std::thread([hDlg]() {
+        auto* r = new AppUpdateResult(ApplyAppUpdate(true));
+        if (!PostMessageW(hDlg, WM_UPDATE_APPLY_DONE, 0, (LPARAM)r)) delete r;
+    }).detach();
+}
+
+static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = (UpdateDialogState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
+        state = (UpdateDialogState*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+
+        ThemeApplyDarkTitleBar(hwnd);
+
+        state->hText = CreateWindowExW(0, L"STATIC", L"Checking for updates...",
+            WS_CHILD | WS_VISIBLE, Dpi(12), Dpi(12), Dpi(380), Dpi(72),
+            hwnd, (HMENU)(intptr_t)IDC_UPDATE_TEXT, g_hInst, NULL);
+        SetFont(state->hText);
+        state->hApply = CreateBtn(hwnd, L"Update now", IDC_UPDATE_APPLY,
+                                  Dpi(170), Dpi(100), Dpi(110), Dpi(32));
+        ShowWindow(state->hApply, SW_HIDE);
+        CreateBtn(hwnd, L"Close", IDCANCEL, Dpi(292), Dpi(100), Dpi(100), Dpi(32));
+        StartUpdateCheck(hwnd);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wParam;
+        const auto& colors = ThemeGetColors();
+        SetBkColor(hdc, colors.bg);
+        SetTextColor(hdc, colors.text);
+        return (LRESULT)ThemeGetBgBrush();
+    }
+    case WM_UPDATE_CHECK_DONE: {
+        std::unique_ptr<AppUpdateResult> r((AppUpdateResult*)lParam);
+        if (!state) return 0;
+        std::wstring text;
+        switch (r->outcome) {
+        case UpdateCheckOutcome::UpToDate:
+            text = L"No updates available. You are on version " +
+                   r->currentVersion + L".";
+            break;
+        case UpdateCheckOutcome::Available:
+            text = L"An update is available for version " +
+                   r->currentVersion + L".";
+            ShowWindow(state->hApply, SW_SHOW);
+            EnableWindow(state->hApply, TRUE);
+            break;
+        case UpdateCheckOutcome::Required:
+            text = L"An update is available for version " + r->currentVersion +
+                   L" and is required by the update policy.";
+            ShowWindow(state->hApply, SW_SHOW);
+            EnableWindow(state->hApply, TRUE);
+            break;
+        case UpdateCheckOutcome::NotPackaged:
+            text = L"Update checks are only available in the packaged "
+                   L"(MSIX) version installed from the .appinstaller file.";
+            break;
+        case UpdateCheckOutcome::Failed:
+            text = L"Update check failed: " + r->message;
+            break;
+        }
+        SetWindowTextW(state->hText, text.c_str());
+        return 0;
+    }
+    case WM_UPDATE_APPLY_DONE: {
+        std::unique_ptr<AppUpdateResult> r((AppUpdateResult*)lParam);
+        if (!state) return 0;
+        ShowWindow(state->hApply, SW_HIDE);
+        if (r->applied) {
+            SetWindowTextW(state->hText,
+                           L"Update applied. Restart the app to run the new version.");
+        } else {
+            std::wstring text = L"Update failed: " + r->message;
+            SetWindowTextW(state->hText, text.c_str());
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_UPDATE_APPLY:
+            if (state) {
+                EnableWindow(state->hApply, FALSE);
+                SetWindowTextW(state->hText,
+                               L"Updating... App Installer finishes the update "
+                               L"and relaunches the app.");
+                StartUpdateApply(hwnd);
+            }
+            return 0;
+        case IDCANCEL:
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        EnableWindow(g_hMainWnd, TRUE);
+        SetForegroundWindow(g_hMainWnd);
+        return 0;
+    case WM_NCDESTROY:
+        delete state;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -3550,6 +3691,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ShowWindow(hDlg, SW_SHOW);
             return 0;
         }
+        // --- Advanced: Check for updates ---
+        case IDM_ADV_CHECK_UPDATE: {
+            EnableWindow(g_hMainWnd, FALSE);
+            auto* updateState = new UpdateDialogState();
+            HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"DisplayMenuClass_Update",
+                L"Check for updates",
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(420), Dpi(180),
+                g_hMainWnd, NULL, g_hInst, updateState);
+            if (!hDlg) {
+                delete updateState;
+                EnableWindow(g_hMainWnd, TRUE);
+                ReportError(L"Failed to open the window.");
+                return 0;
+            }
+            ShowWindow(hDlg, SW_SHOW);
+            return 0;
+        }
         // --- Profile list selection ---
         case IDC_LIST_PROFILES:
             if (HIWORD(wParam) == LBN_SELCHANGE) {
@@ -3579,8 +3738,89 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// --- Headless update entry points ---
+//   display_menu.exe --update-check [--update-result <path>]
+//   display_menu.exe --update-apply [--update-result <path>]
+// These run the same check/apply code as the update dialog, without
+// creating a window, so scripts (and the release verification) can
+// drive an update non-interactively. The outcome is written to the
+// result file as UTF-8 key=value lines; the default location is
+// update-result.txt in the data directory. Exit codes are defined
+// by UpdateExitCode in update_logic.h. With --update-apply, this
+// process is normally terminated by the deployment itself, so the
+// file may be left at phase=applying; success is then visible in
+// the installed package version.
+
+static std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                                NULL, 0, NULL, NULL);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                        s.data(), n, NULL, NULL);
+    return s;
+}
+
+static void WriteUpdateResultFile(const std::wstring& path,
+                                  const AppUpdateResult& r,
+                                  const char* phase, bool applyRequested) {
+    std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    char hr[32];
+    snprintf(hr, sizeof(hr), "0x%08lX", (unsigned long)r.hresult);
+    out << "state=" << UpdateOutcomeKey(r.outcome) << "\n";
+    out << "phase=" << phase << "\n";
+    out << "currentVersion=" << ToUtf8(r.currentVersion) << "\n";
+    out << "appInstallerUri=" << ToUtf8(r.appInstallerUri) << "\n";
+    out << "applied=" << (r.applied ? "true" : "false") << "\n";
+    out << "applyRequested=" << (applyRequested ? "true" : "false") << "\n";
+    out << "hresult=" << hr << "\n";
+    out << "message=" << ToUtf8(r.message) << "\n";
+}
+
+// Returns the process exit code when a headless update argument was
+// given, or -1 when the GUI should start normally.
+static int RunHeadlessUpdateIfRequested() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return -1;
+    bool check = false, apply = false;
+    std::wstring resultPath;
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--update-check") == 0) check = true;
+        else if (wcscmp(argv[i], L"--update-apply") == 0) apply = true;
+        else if (wcscmp(argv[i], L"--update-result") == 0 && i + 1 < argc)
+            resultPath = argv[++i];
+    }
+    if (!check && !apply) {
+        LocalFree(argv);
+        return -1;
+    }
+    if (resultPath.empty()) resultPath = GetDataDir() + L"update-result.txt";
+
+    AppUpdateResult r = CheckForAppUpdate();
+    WriteUpdateResultFile(resultPath, r, "check", apply);
+    int code;
+    if (apply && UpdateOutcomeHasUpdate(r.outcome)) {
+        WriteUpdateResultFile(resultPath, r, "applying", apply);
+        AppUpdateResult a = ApplyAppUpdate(false);
+        WriteUpdateResultFile(resultPath, a, "final", apply);
+        code = UpdateExitCode(a.outcome, true, a.applied);
+    } else {
+        code = UpdateExitCode(r.outcome, apply, false);
+    }
+    LocalFree(argv);
+    return code;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hInst = hInstance;
+
+    // Headless update modes run before everything else: no window,
+    // and no single-instance hand-off (a running GUI instance must
+    // not swallow a scripted update check).
+    int headlessCode = RunHeadlessUpdateIfRequested();
+    if (headlessCode >= 0) return headlessCode;
 
     // Single instance: a second launch focuses the existing window
     // instead of opening a competing copy (both would write the same
@@ -3681,6 +3921,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wcHist.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wcHist.hbrBackground = ThemeGetBgBrush();
     RegisterClassExW(&wcHist);
+
+    // Update dialog class
+    WNDCLASSEXW wcUpdate = {};
+    wcUpdate.cbSize = sizeof(wcUpdate);
+    wcUpdate.lpfnWndProc = UpdateDlgProc;
+    wcUpdate.hInstance = hInstance;
+    wcUpdate.lpszClassName = L"DisplayMenuClass_Update";
+    wcUpdate.hIcon = g_hIconApp;
+    wcUpdate.hIconSm = g_hIconSm;
+    wcUpdate.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wcUpdate.hbrBackground = ThemeGetBgBrush();
+    RegisterClassExW(&wcUpdate);
 
     // Layout visualization class
     WNDCLASSEXW wcLayout = {};

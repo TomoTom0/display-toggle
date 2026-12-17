@@ -92,6 +92,7 @@ Save New dialog を開いて現在のディスプレイ構成を新規プロフ�
 | Generate individual exe | bin/individual/ にランチャーexeを生成 |
 | Open bin folder | bin/individual/ フォルダをエクスプローラーで開く |
 | History | 過去の上書き・削除されたプロファイルを閲覧・復元 |
+| Check for updates | 更新を確認し、あればダイアログから適用（MSIX パッケージ版のみ。詳細は docs/dev/sideload-update.md） |
 
 ## History
 
