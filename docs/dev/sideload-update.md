@@ -12,6 +12,12 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
   - `EasyDisplaySwitcher.appinstaller` — パッケージの Identity
     （Name / Publisher / Version）と更新先 URI を記した XML。
     `packaging/make-appinstaller.py` が manifest から生成します
+  - 利用者向けの入口は、この2ファイルではなく
+    `Install-EasyDisplaySwitcher.bat`（repo では `packaging/` に
+    ある1ファイルのインストーラ）です。署名証明書（公開鍵）を
+    Base64 で埋め込んであり、実行すると管理者へ昇格して証明書の
+    信頼登録を行い、続けて `.appinstaller` の URL から最新版を
+    インストールします。利用者が用意するファイルはこれ1つです
 - `.appinstaller` には `UpdateSettings` として「起動時に更新を確認
   （`HoursBetweenUpdateChecks="0"`）」が入っています。この自動確認
   は Windows（App Installer）が行います。これとは別に、アプリ内
@@ -86,15 +92,30 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
    - 資産として次の2ファイルを、**このファイル名のまま**添付
      - `EasyDisplaySwitcher.msix`（署名済み）
      - `EasyDisplaySwitcher.appinstaller`
+   - あわせて `Install-EasyDisplaySwitcher.bat`（`packaging/` の
+     ものと同一ファイル。バージョンに依存しないので毎回同じ
+     ファイルでよい）も資産に添付します
    - latest のダウンロード URL が常に最新 Release を指すため、
      利用者側の設定変更は不要です
 
 5. **利用者への案内**
 
-   - 初回: 自己署名証明書の信頼登録（Root / Trusted Publisher へ
-     登録）→ `EasyDisplaySwitcher.appinstaller` を開いてインストール
+   - 初回: Release の資産から `Install-EasyDisplaySwitcher.bat`
+     をダウンロードして実行するだけです。管理者への昇格、
+     自己署名証明書の信頼登録（Root / Trusted Publisher）、
+     `.appinstaller` 経由のインストール、バージョン表示までを
+     1回の実行で行います
    - 以後: アプリ起動時に自動で更新が確認され、新しい Release が
      出ていれば自動で更新されます
+   - スクリプトを使わない場合は、手動でも同じことができます。
+     証明書ファイル（`MuseTest.cer`、署名証明書の公開鍵）を
+     管理者 PowerShell で登録し、`.appinstaller` を開きます
+
+     ```powershell
+     Import-Certificate -FilePath .\MuseTest.cer -CertStoreLocation Cert:\LocalMachine\Root
+     Import-Certificate -FilePath .\MuseTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
+     Add-AppxPackage -AppInstallerFile "https://github.com/TomoTom0/display-toggle/releases/latest/download/EasyDisplaySwitcher.appinstaller"
+     ```
 
 ## アプリ内更新
 
