@@ -107,6 +107,13 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 - **インストールが拒否される**: 署名証明書が信頼されていないか、
   証明書の Subject と manifest の Publisher が一致していない
   可能性があります
+- **エラー 0x80D05011（Msixvc から展開できない）**: パッケージの
+  URI が http(s) の場合、展開に Msixvc サポートが必要です。
+  `Get-AppxPackage -AllUsers` で `Microsoft.Msixvc` が無い環境では
+  リモート URI から展開できません（soyo で実測）。その場合は
+  パッケージ URI を到達可能なローカルパス／UNC に差し替えて
+  検証してください。通常の Windows 11 環境では App Installer と
+  ともに Msixvc が入っています
 - `.appinstaller` のルート要素にある `Version="1.0.0.0"` は
   ファイル形式のバージョンであり、アプリのバージョンでは
   ありません。アプリのバージョンは `<MainPackage Version="...">`
