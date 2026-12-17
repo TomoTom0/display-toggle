@@ -31,10 +31,15 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 
 ## 前提
 
-- 署名証明書: パッケージは manifest の Publisher と一致する証明書で
-  署名されている必要があります。自己署名証明書を使う場合は、利用
-  する PC の証明書ストア（CurrentUser の Root / TrustedPublisher 等）
-  にその証明書を信頼登録しておく必要があります
+- 署名証明書（決定済み）: 署名は自己署名証明書で行います
+  （Subject `CN=Muse Test`、soyo の LocalMachine ストアにあるもの。
+  2026-12-17 決定）。CA 証明書への移行は予定していません。
+  配布範囲が不特定多数に広がる場合は再検討します
+- 自己署名のため、配布先 PC では初回にその証明書の信頼登録
+  （Root / Trusted Publisher への登録）が必要です。これが初回
+  インストールの前提条件です
+- パッケージは manifest の Publisher と一致する証明書で署名
+  されている必要があります
 - repo の `packaging/AppxManifest.xml` はテンプレートです
   （Publisher は `CN=PUBLISHER_PLACEHOLDER`）。実際の Publisher は
   ビルド時に staging 側へだけ反映し、repo には実値を入れません。
@@ -58,8 +63,8 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 2. **ビルドとパッケージ作成**
 
    ```bat
-   set DT_PUBLISHER=CN=<署名証明書の Subject>
-   set DT_PUBLISHER_DISPLAY_NAME=<表示名>
+   set DT_PUBLISHER=CN=Muse Test
+   set DT_PUBLISHER_DISPLAY_NAME=Muse Test
    mise run package
    ```
 
@@ -70,9 +75,10 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 
 3. **署名する**
 
-   manifest の Publisher と一致する証明書で MSIX に署名します
-   （signtool）。署名の済んでいない MSIX は Windows に
-   インストールできません。
+   自己署名証明書（Subject `CN=Muse Test`、soyo の LocalMachine
+   ストアにあるもの）で MSIX に署名します（signtool）。
+   manifest の Publisher と一致している必要があります。
+   署名の済んでいない MSIX は Windows にインストールできません。
 
 4. **GitHub Release を作る**
 
@@ -85,8 +91,8 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 
 5. **利用者への案内**
 
-   - 初回: 署名証明書の信頼登録（自己署名の場合）→
-     `EasyDisplaySwitcher.appinstaller` を開いてインストール
+   - 初回: 自己署名証明書の信頼登録（Root / Trusted Publisher へ
+     登録）→ `EasyDisplaySwitcher.appinstaller` を開いてインストール
    - 以後: アプリ起動時に自動で更新が確認され、新しい Release が
      出ていれば自動で更新されます
 
@@ -97,7 +103,8 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 `.appinstaller` 経由でインストールし、同じ場所のファイルを
 バージョン B に差し替えてアプリを起動すると、更新が適用され
 `Get-AppxPackage -Name EasyDisplaySwitcher` の Version が B に
-なります。署名は A・B とも同じ証明書で行います。
+なります。署名は A・B とも同じ自己署名証明書（`CN=Muse Test`）で
+行います。
 
 ## トラブルシューティング
 
