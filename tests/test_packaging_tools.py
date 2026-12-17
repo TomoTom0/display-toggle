@@ -1,0 +1,171 @@
+"""Unit tests for the packaging tools (make-appinstaller.py / set-version.py).
+
+Run from the repository root:
+
+    python3 -m unittest tests.test_packaging_tools
+
+These are platform-independent: they only exercise XML generation and
+version rewriting, never MakeAppx/signtool.
+"""
+import importlib.util
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+APPINSTALLER_NS = "http://schemas.microsoft.com/appx/appinstaller/2018"
+
+
+def load_module(name, filename):
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "packaging" / filename
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+make_appinstaller = load_module("make_appinstaller", "make-appinstaller.py")
+set_version = load_module("set_version", "set-version.py")
+
+MANIFEST_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  IgnorableNamespaces="uap">
+  <Identity
+    Name="EasyDisplaySwitcher"
+    Version="{version}"
+    Publisher="{publisher}"
+    ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Easy Display Switcher</DisplayName>
+    <PublisherDisplayName>Test</PublisherDisplayName>
+    <Logo>assets\\StoreLogo.png</Logo>
+  </Properties>
+</Package>
+"""
+
+
+class PackagingToolsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_manifest(self, version="0.1.0.0", publisher="CN=Muse Test"):
+        path = self.dir / "AppxManifest.xml"
+        path.write_text(
+            MANIFEST_TEMPLATE.format(version=version, publisher=publisher),
+            encoding="utf-8",
+        )
+        return path
+
+    # --- make-appinstaller.py ---
+
+    def test_generated_appinstaller_matches_manifest(self):
+        manifest = self.write_manifest(version="0.2.3.4")
+        out = self.dir / "EasyDisplaySwitcher.appinstaller"
+        make_appinstaller.generate(manifest, out)
+        root = ET.parse(out).getroot()
+        self.assertEqual(root.tag, f"{{{APPINSTALLER_NS}}}AppInstaller")
+        self.assertEqual(
+            root.get("Uri"), make_appinstaller.DEFAULT_APPINSTALLER_URI
+        )
+        main = root.find(f"{{{APPINSTALLER_NS}}}MainPackage")
+        self.assertEqual(main.get("Name"), "EasyDisplaySwitcher")
+        self.assertEqual(main.get("Publisher"), "CN=Muse Test")
+        self.assertEqual(main.get("Version"), "0.2.3.4")
+        self.assertEqual(main.get("ProcessorArchitecture"), "x64")
+        self.assertEqual(
+            main.get("Uri"), make_appinstaller.DEFAULT_PACKAGE_URI
+        )
+        on_launch = root.find(
+            f"{{{APPINSTALLER_NS}}}UpdateSettings/"
+            f"{{{APPINSTALLER_NS}}}OnLaunch"
+        )
+        self.assertIsNotNone(on_launch)
+        self.assertEqual(on_launch.get("HoursBetweenUpdateChecks"), "0")
+
+    def test_uri_overrides(self):
+        manifest = self.write_manifest()
+        out = self.dir / "x.appinstaller"
+        make_appinstaller.generate(
+            manifest,
+            out,
+            appinstaller_uri="http://localhost:8765/app.appinstaller",
+            package_uri="http://localhost:8765/app.msix",
+        )
+        root = ET.parse(out).getroot()
+        self.assertEqual(
+            root.get("Uri"), "http://localhost:8765/app.appinstaller"
+        )
+        main = root.find(f"{{{APPINSTALLER_NS}}}MainPackage")
+        self.assertEqual(main.get("Uri"), "http://localhost:8765/app.msix")
+
+    def test_placeholder_publisher_refused(self):
+        manifest = self.write_manifest(publisher="CN=PUBLISHER_PLACEHOLDER")
+        with self.assertRaises(ValueError):
+            make_appinstaller.generate(
+                manifest, self.dir / "x.appinstaller"
+            )
+
+    def test_bad_version_refused(self):
+        manifest = self.write_manifest(version="1.2")
+        with self.assertRaises(ValueError):
+            make_appinstaller.generate(
+                manifest, self.dir / "x.appinstaller"
+            )
+
+    # --- set-version.py ---
+
+    def test_set_version_updates_manifest_and_appinstaller(self):
+        manifest = self.write_manifest(version="0.1.0.0")
+        appinstaller = self.dir / "x.appinstaller"
+        make_appinstaller.generate(manifest, appinstaller)
+        rc = set_version.main(
+            ["0.1.1.0", "--manifest", str(manifest),
+             "--appinstaller", str(appinstaller)]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            set_version.manifest_version(manifest), (0, 1, 1, 0)
+        )
+        root = ET.parse(appinstaller).getroot()
+        main = root.find(f"{{{APPINSTALLER_NS}}}MainPackage")
+        self.assertEqual(main.get("Version"), "0.1.1.0")
+        # The root Version is the file-format version, not the app's.
+        self.assertEqual(root.get("Version"), "1.0.0.0")
+
+    def test_set_version_rejects_non_increasing(self):
+        manifest = self.write_manifest(version="0.1.1.0")
+        rc = set_version.main(["0.1.0.0", "--manifest", str(manifest)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(
+            set_version.manifest_version(manifest), (0, 1, 1, 0)
+        )
+
+    def test_bump(self):
+        self.assertEqual(
+            set_version.bump_version((0, 1, 2, 3), "build"), (0, 1, 3, 0)
+        )
+        self.assertEqual(
+            set_version.bump_version((0, 1, 2, 3), "major"), (1, 0, 0, 0)
+        )
+        manifest = self.write_manifest(version="0.1.0.0")
+        rc = set_version.main(
+            ["--bump", "minor", "--manifest", str(manifest)]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            set_version.manifest_version(manifest), (0, 2, 0, 0)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

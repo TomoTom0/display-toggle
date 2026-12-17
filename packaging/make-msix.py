@@ -8,8 +8,15 @@ MSIX is an OPC (Open Packaging Convention) ZIP archive containing:
 - Application payload
 
 Usage: python make-msix.py [--output path.msix]
+                           [--appinstaller-uri URI] [--package-uri URI]
+                           [--skip-appinstaller]
+
+Also writes an .appinstaller file next to the MSIX (same Identity as
+the staged manifest) so the package can be installed with automatic
+updates; see make-appinstaller.py and docs/dev/sideload-update.md.
 """
 import hashlib
+import importlib.util
 import os
 import sys
 import zipfile
@@ -111,11 +118,36 @@ def create_msix(staging: Path, output: Path):
     print(f"Size: {output.stat().st_size / 1024:.1f} KB")
 
 
+def generate_appinstaller(manifest_path, output_path, appinstaller_uri,
+                          package_uri):
+    """Generate the .appinstaller for this package via make-appinstaller.py."""
+    spec = importlib.util.spec_from_file_location(
+        "make_appinstaller", SCRIPT_DIR / "make-appinstaller.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.generate(
+        manifest_path,
+        output_path,
+        appinstaller_uri=appinstaller_uri,
+        package_uri=package_uri,
+    )
+
+
 def main():
     output_arg = None
+    appinstaller_uri = None
+    package_uri = None
+    skip_appinstaller = False
     for i, arg in enumerate(sys.argv[1:]):
         if arg == "--output" and i + 1 < len(sys.argv[1:]):
             output_arg = sys.argv[i + 2]
+        elif arg == "--appinstaller-uri" and i + 1 < len(sys.argv[1:]):
+            appinstaller_uri = sys.argv[i + 2]
+        elif arg == "--package-uri" and i + 1 < len(sys.argv[1:]):
+            package_uri = sys.argv[i + 2]
+        elif arg == "--skip-appinstaller":
+            skip_appinstaller = True
 
     output_path = Path(output_arg) if output_arg else PROJECT_ROOT / "dist" / "msix" / "EasyDisplaySwitcher.msix"
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,6 +175,15 @@ def main():
         sys.exit(2)
 
     create_msix(STAGING_DIR, output_path)
+    if not skip_appinstaller:
+        appinstaller_path = generate_appinstaller(
+            manifest,
+            output_path.with_name("EasyDisplaySwitcher.appinstaller"),
+            appinstaller_uri,
+            package_uri,
+        )
+        print(f"Created: {appinstaller_path} "
+              "(install through this file to enable automatic updates)")
     print("NOTE: this package is UNSIGNED. Windows will refuse to install "
           "it until it is signed with a certificate matching the manifest "
           "Publisher (signtool / MakeAppx sign).")

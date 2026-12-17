@@ -59,8 +59,16 @@ display_toggle.exe generate          REM プロファイルごとのランチャ
 
 保存場所（上記）に `.bin` があるか確認してください。ファイルが破損している場合は検証で弾かれ、一覧に表示されません。
 
+## 配布と更新
+
+MSIX を `.appinstaller` 経由でインストールすると、Microsoft Store を
+介さずに Windows の App Installer が自動更新します。配布・リリース
+手順は [docs/dev/sideload-update.md](docs/dev/sideload-update.md) を
+参照してください。
+
 ## ドキュメント
 
 - [docs/usage/gui.md](docs/usage/gui.md) / [docs/usage/cli.md](docs/usage/cli.md) — 使い方
+- [docs/dev/sideload-update.md](docs/dev/sideload-update.md) — サイドロード配布と自動更新（MSIX + .appinstaller）
 - [docs/README.md](docs/README.md) — ドキュメント構成と更新ルール
 - [docs/third-party.md](docs/third-party.md) — サードパーティライセンス（nlohmann/json）

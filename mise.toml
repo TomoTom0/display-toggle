@@ -43,6 +43,6 @@ description = "Generate placeholder icons for MSIX packaging (requires Pillow)"
 run = "python packaging/generate-placeholder-icons.py"
 
 [tasks.package]
-description = "Build MSIX package for Microsoft Store (requires Windows SDK)"
+description = "Build MSIX package + .appinstaller for sideload/Store distribution (requires Windows SDK; see docs/dev/sideload-update.md)"
 run = "cmd.exe /c 'packaging\\make-package.bat'"
 depends = ["build-all"]
