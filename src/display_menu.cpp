@@ -740,6 +740,16 @@ struct EditorState {
     int selectedIndex = -1;
     int dragOffsetX = 0;
     int dragOffsetY = 0;
+    // While dragging, the tile is tracked in UI coordinates and
+    // painted there; the display coordinates are committed once,
+    // on release. Routing every mouse move through display space
+    // and back (two truncating conversions at editor scale, where
+    // one UI pixel spans several display pixels) made the tile
+    // hesitate and jump instead of following the cursor.
+    bool dragHasUiPos = false;
+    int dragUiX = 0;
+    int dragUiY = 0;
+    RECT dragPrevRect = { 0, 0, 0, 0 };  // last painted drag rect
 };
 
 static void CalcEditorBounds(EditorState& state) {
@@ -1241,6 +1251,13 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         int mh = (int)(mr.height * state.scale);
 
         bool isDragged = (state.dragIndex == (int)i);
+        if (isDragged && state.dragHasUiPos) {
+            // Mid-drag the tile lives at the cursor, in UI space;
+            // its display coordinates are committed on release.
+            tl.x = state.dragUiX;
+            tl.y = state.dragUiY;
+            state.dragPrevRect = { tl.x, tl.y, tl.x + mw, tl.y + mh };
+        }
         bool isSelected = (state.selectedIndex == (int)i);
         bool isPrimary = (mr.x == 0 && mr.y == 0);
         COLORREF bgColor, borderColor;
@@ -1497,6 +1514,10 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (mx >= tl.x && mx <= tl.x + mw && my >= tl.y && my <= tl.y + mh) {
                 state->dragIndex = i;
                 state->selectedIndex = i;
+                state->dragHasUiPos = true;
+                state->dragUiX = tl.x;
+                state->dragUiY = tl.y;
+                state->dragPrevRect = { tl.x, tl.y, tl.x + mw, tl.y + mh };
                 state->dragOffsetX = mx - tl.x;
                 state->dragOffsetY = my - tl.y;
                 SetCapture(hwnd);
@@ -1532,23 +1553,43 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         int mx = (int)(short)LOWORD(lParam);
         int my = (int)(short)HIWORD(lParam);
 
-        int targetUIX = mx - state->dragOffsetX;
-        int targetUIY = my - state->dragOffsetY;
-        POINT newDispPos = UIToDisplay(*state, targetUIX, targetUIY);
+        // Track the cursor in UI space only. The display position
+        // is committed on release; converting on every move (and
+        // repainting the whole window each time) is what made the
+        // drag trail behind the cursor and advance in jumps.
+        state->dragUiX = mx - state->dragOffsetX;
+        state->dragUiY = my - state->dragOffsetY;
+        state->dragHasUiPos = true;
 
-        state->monitorRects[state->dragIndex].x = newDispPos.x;
-        state->monitorRects[state->dragIndex].y = newDispPos.y;
-
-        InvalidateRect(hwnd, NULL, TRUE);
+        auto& mr = state->monitorRects[state->dragIndex];
+        int mw = (int)(mr.width * state->scale);
+        int mh = (int)(mr.height * state->scale);
+        RECT next = { state->dragUiX, state->dragUiY,
+                      state->dragUiX + mw, state->dragUiY + mh };
+        RECT dirty = state->dragPrevRect;
+        UnionRect(&dirty, &dirty, &next);
+        InflateRect(&dirty, Dpi(8), Dpi(8));
+        InvalidateRect(hwnd, &dirty, TRUE);
         return 0;
     }
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE: {
-        if (state) state->dragIndex = -1;
+        if (state) {
+            state->dragIndex = -1;
+            state->dragHasUiPos = false;
+        }
         break;
     }
     case WM_LBUTTONUP: {
         if (!state || state->dragIndex < 0) break;
+
+        // Commit the drop position to display coordinates, once.
+        if (state->dragHasUiPos) {
+            POINT disp = UIToDisplay(*state, state->dragUiX, state->dragUiY);
+            state->monitorRects[state->dragIndex].x = disp.x;
+            state->monitorRects[state->dragIndex].y = disp.y;
+        }
+        state->dragHasUiPos = false;
 
         SnapMonitor(*state, state->dragIndex);
 
