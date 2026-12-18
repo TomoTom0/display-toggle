@@ -1198,9 +1198,14 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         }
         if (unavailable) {
             // A dashed outline over the bezel and, on tiles big
-            // enough to carry it, a centred "Not connected" pill:
-            // the frost alone could still be read as a colour
-            // variant of a live display.
+            // enough to carry it, a centred disconnect medallion:
+            // the DisconnectDisplay glyph on a dark disc. The
+            // frost alone could still be read as a colour variant
+            // of a live display. An earlier version spelled the
+            // state out in a "Not connected" text pill; the icon
+            // says the same thing without words, at a size set by
+            // the tile rather than by the wording, and matches
+            // the rail row's disconnect icon.
             ID2D1StrokeStyle* dash = nullptr;
             if (g_d2dFactory) {
                 g_d2dFactory->CreateStrokeStyle(
@@ -1213,21 +1218,23 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
             D2DStrokeRounded(rt, box, brad, RGB(255, 255, 255), 1.5f,
                              0.9f, dash);
             if (dash) dash->Release();
-            if ((box.right - box.left) >= Dpi(120) &&
-                (box.bottom - box.top) >= Dpi(64)) {
-                IDWriteTextFormat* ncFmt = D2DTextFormat((float)Dpi(10),
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD);
-                float tw = D2DMeasureText(ncFmt, L"Not connected");
-                int pw = (int)(tw + 0.5f) + Dpi(16);
-                int ph = Dpi(19);
+            if ((box.right - box.left) >= Dpi(80) &&
+                (box.bottom - box.top) >= Dpi(48)) {
                 int cx = (inner.left + inner.right) / 2;
                 int cy = (inner.top + inner.bottom) / 2;
-                RECT pill = { cx - pw / 2, cy - ph / 2,
-                              cx - pw / 2 + pw, cy - ph / 2 + ph };
-                D2DFillRounded(rt, pill, (float)Dpi(9),
+                int disc = innerH / 3;
+                if (disc > Dpi(46)) disc = Dpi(46);
+                if (disc < Dpi(30)) disc = Dpi(30);
+                RECT discRc = { cx - disc / 2, cy - disc / 2,
+                                cx - disc / 2 + disc, cy - disc / 2 + disc };
+                D2DFillRounded(rt, discRc, (float)(disc / 2),
                                RGB(24, 24, 30), 0.55f);
-                D2DDrawText(rt, L"Not connected", pill, ncFmt,
-                            RGB(255, 255, 255));
+                IDWriteTextFormat* ncFmt = D2DTextFormat(
+                    (float)(disc * 58 / 100),
+                    DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+                D2DDrawText(rt, L"\uEA14", discRc, ncFmt,
+                            RGB(255, 255, 255), DWRITE_TEXT_ALIGNMENT_CENTER,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.95f);
                 if (ncFmt) ncFmt->Release();
             }
         }
