@@ -199,7 +199,7 @@ static HWND CreateIconBtn(HWND parent, const wchar_t* text, int id, int x, int y
 static const wchar_t* ButtonGlyph(int id) {
     switch (id) {
     case IDC_BTN_SAVE:    return L"\uE74E";  // Save
-    case IDC_BTN_LOAD:    return L"\uE8E5";  // Open file
+    case IDC_BTN_LOAD:    return L"\uE896";  // Download (load onto this machine)
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
     case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
     case IDC_BTN_ADV:     return L"\uE713";  // Setting
@@ -946,7 +946,8 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                             const std::wstring& name, LONG width, LONG height,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
-                            COLORREF textColor, COLORREF dimColor) {
+                            COLORREF textColor, COLORREF dimColor,
+                            bool unavailable = false) {
     float radius = (float)Dpi(13);
     RECT scr = box;
     if (frameWidth == 0) {
@@ -978,6 +979,16 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         inner.right -= bez;
         inner.bottom -= Dpi(8);
         D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
+        if (unavailable) {
+            // This display is in the profile but not connected, so
+            // the profile cannot load as-is - and the stage has to
+            // say that on the display itself, not only through the
+            // Load button being disabled. Frost the screen with the
+            // stage's ground colour so its own colours wash out,
+            // and mark it again after the text is on (below).
+            D2DFillRounded(rt, inner, (float)Dpi(5),
+                BlendColor(tcols.stageTop, tcols.stageBottom, 0.5), 0.55f);
+        }
 
         int innerH = inner.bottom - inner.top;
         // The name and the resolution identify the display, so
@@ -1006,7 +1017,8 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         nameRc.bottom = nameRc.top + (int)nameSize + (compact ? Dpi(2) : Dpi(3));
         D2DDrawText(rt, name, nameRc, nameFmt, RGB(255, 255, 255),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    unavailable ? 0.8f : 1.0f);
         {
             std::wstring res = std::to_wstring(width) + L"x" +
                                std::to_wstring(height);
@@ -1017,7 +1029,8 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
             resRc.bottom = resRc.top + (compact ? Dpi(11) : Dpi(15));
             D2DDrawText(rt, res, resRc, resFmt, RGB(255, 255, 255),
                         DWRITE_TEXT_ALIGNMENT_LEADING,
-                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 0.85f);
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        unavailable ? 0.6f : 0.85f);
         }
         if (nameFmt) nameFmt->Release();
         if (resFmt) resFmt->Release();
@@ -1047,6 +1060,41 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
             DrawScreenStar(rt, (float)(box.right - Dpi(15)),
                            (float)(box.top + Dpi(15)), (float)Dpi(12),
                            RGB(245, 183, 49));
+        }
+        if (unavailable) {
+            // A dashed outline over the bezel and, on tiles big
+            // enough to carry it, a centred "Not connected" pill:
+            // the frost alone could still be read as a colour
+            // variant of a live display.
+            ID2D1StrokeStyle* dash = nullptr;
+            if (g_d2dFactory) {
+                g_d2dFactory->CreateStrokeStyle(
+                    D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT,
+                        D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                        D2D1_LINE_JOIN_MITER, 10.0f,
+                        D2D1_DASH_STYLE_DASH, 0.0f),
+                    nullptr, 0, &dash);
+            }
+            D2DStrokeRounded(rt, box, brad, RGB(255, 255, 255), 1.5f,
+                             0.9f, dash);
+            if (dash) dash->Release();
+            if ((box.right - box.left) >= Dpi(120) &&
+                (box.bottom - box.top) >= Dpi(64)) {
+                IDWriteTextFormat* ncFmt = D2DTextFormat((float)Dpi(10),
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                float tw = D2DMeasureText(ncFmt, L"Not connected");
+                int pw = (int)(tw + 0.5f) + Dpi(16);
+                int ph = Dpi(19);
+                int cx = (inner.left + inner.right) / 2;
+                int cy = (inner.top + inner.bottom) / 2;
+                RECT pill = { cx - pw / 2, cy - ph / 2,
+                              cx - pw / 2 + pw, cy - ph / 2 + ph };
+                D2DFillRounded(rt, pill, (float)Dpi(9),
+                               RGB(24, 24, 30), 0.55f);
+                D2DDrawText(rt, L"Not connected", pill, ncFmt,
+                            RGB(255, 255, 255));
+                if (ncFmt) ncFmt->Release();
+            }
         }
         return;
     } else {
@@ -2257,6 +2305,14 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     // tiles independently to fill the pane; that filled the space
     // but stretched a 16:9 display into a near-square, so the shape
     // stopped identifying the display.)
+    // When a saved profile is on the stage, mark the displays it
+    // cannot reach: the same per-display matching the rail cards
+    // use, so the stage and the rail never disagree about which
+    // displays are missing.
+    std::vector<char> stageAvail;
+    if (!g_isPresentSelected)
+        stageAvail = PerDisplayAvailable(g_currentDisplays, g_presentDisplays);
+
     int index = 0;
     for (auto& d : g_currentDisplays) {
         RECT boxRc;
@@ -2267,11 +2323,13 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
         bool isPrimary = (d.x == 0 && d.y == 0);
+        bool unavailable = index < (int)stageAvail.size() && !stageAvail[index];
         D2DShadow(rt, boxRc, (float)Dpi(7));
         DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
-                        0, false, isPrimary, colors.text, colors.textDim);
+                        0, false, isPrimary, colors.text, colors.textDim,
+                        unavailable);
         index++;
     }
     D2DEnd();
