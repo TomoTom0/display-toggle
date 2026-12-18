@@ -495,6 +495,111 @@ static void D2DDrawText(ID2D1RenderTarget* rt, const std::wstring& text,
     br->Release();
 }
 
+// A text renderer that paints nothing and only records where the
+// layout engine used glyph index 0 (.notdef - the hollow box shown
+// for a character no font in the fallback chain can render).
+class NotdefProbe : public IDWriteTextRenderer {
+public:
+    std::vector<UINT32> badPositions;  // text positions, in WCHARs
+    ULONG refs = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) ||
+            riid == __uuidof(IDWritePixelSnapping) ||
+            riid == __uuidof(IDWriteTextRenderer)) {
+            *ppv = static_cast<IDWriteTextRenderer*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* isDisabled) override {
+        *isDisabled = TRUE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) override {
+        *m = DWRITE_MATRIX{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* ppd) override {
+        *ppd = 1.0f;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT, FLOAT,
+            DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* run,
+            const DWRITE_GLYPH_RUN_DESCRIPTION* desc, IUnknown*) override {
+        if (!run || !desc || !run->glyphIndices) return S_OK;
+        for (UINT32 g = 0; g < run->glyphCount; g++) {
+            if (run->glyphIndices[g] != 0) continue;
+            UINT32 rel = desc->clusterMap ? desc->clusterMap[g] : 0;
+            badPositions.push_back(desc->textPosition + rel);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT,
+            const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT,
+            const DWRITE_STRIKETHROUGH*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT,
+            IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override { return S_OK; }
+};
+
+// A profile name is a filename, and a filename can carry characters
+// no font here can render (an emoji or a private-use codepoint that
+// ended up in the name). DrawText paints those as the hollow
+// .notdef box - a mystery square after the name that reads as part
+// of the UI. For display only, drop every character the layout
+// engine itself would paint as .notdef, measured with the same
+// engine and the same font the card paints with. The stored name
+// (and the profile file) is untouched.
+static std::wstring SanitizeDisplayName(const std::wstring& name) {
+    if (name.empty() || !D2DEnsure()) return name;
+    static std::map<std::wstring, std::wstring> cache;
+    auto it = cache.find(name);
+    if (it != cache.end()) return it->second;
+    std::wstring out = name;
+    IDWriteTextFormat* fmt = D2DTextFormat((float)Dpi(13),
+        DWRITE_FONT_WEIGHT_NORMAL);
+    IDWriteTextLayout* layout = nullptr;
+    if (fmt && SUCCEEDED(g_dwFactory->CreateTextLayout(
+                name.c_str(), (UINT32)name.size(), fmt,
+                100000.0f, 100000.0f, &layout)) && layout) {
+        NotdefProbe* probe = new NotdefProbe();
+        layout->Draw(nullptr, probe, 0.0f, 0.0f);
+        if (!probe->badPositions.empty()) {
+            std::vector<bool> badStart(name.size(), false);
+            for (UINT32 p : probe->badPositions) {
+                if (p >= name.size()) continue;
+                // A flagged low surrogate belongs to the codepoint
+                // that starts at its high surrogate.
+                if (IS_LOW_SURROGATE(name[p]) && p > 0) p--;
+                badStart[p] = true;
+            }
+            std::wstring cleaned;
+            cleaned.reserve(name.size());
+            for (size_t i = 0; i < name.size();) {
+                size_t len = (IS_HIGH_SURROGATE(name[i]) && i + 1 < name.size())
+                             ? 2 : 1;
+                if (!badStart[i]) cleaned.append(name, i, len);
+                i += len;
+            }
+            if (!cleaned.empty()) out = cleaned;
+        }
+        probe->Release();
+        layout->Release();
+    }
+    if (fmt) fmt->Release();
+    cache[name] = out;
+    return out;
+}
+
 static float D2DMeasureText(IDWriteTextFormat* fmt, const std::wstring& s) {
     if (!fmt || !g_dwFactory) return 0;
     IDWriteTextLayout* layout = nullptr;
@@ -1851,8 +1956,15 @@ static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
                            ThemeGetTileGradient((int)i).top);
             D2DStrokeRounded(rt, tr, (float)Dpi(3), colors.bezel, 1.0f);
         } else {
+            // Not connected: a hollow outline, drawn at full text
+            // strength and a heavier weight than before - the old
+            // 1px stroke in the pale inactive-border colour all but
+            // vanished on the glass, so a missing display read as a
+            // stray faint box instead of as a display that is not
+            // there. The card's disconnect icon flags the state;
+            // this keeps the picture legible.
             D2DStrokeRounded(rt, tr, (float)Dpi(3),
-                             colors.monitorInactiveBorder, 1.0f);
+                             colors.textDim, 1.5f);
         }
     }
 }
@@ -2010,8 +2122,9 @@ static void FillPanelGlass(ID2D1RenderTarget* rt, const RECT& rc) {
 }
 
 // Draws one profile card (owner-drawn listbox item): the profile's
-// arrangement as a miniature, its name beneath, and a status dot
-// (green: everything available; amber: some displays missing).
+// arrangement as a miniature, its name beside it, and, when some
+// of its displays are not connected, a disconnect icon in a fixed
+// slot at the row's right end.
 static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     RECT rc = dis->rcItem;
     const auto& colors = ThemeGetColors();
@@ -2041,7 +2154,8 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     }
 
     // A rail row: the profile's arrangement miniature on the left,
-    // its name beside it, the availability dot at the right end.
+    // its name beside it, a disconnect icon at the right end
+    // when some of its displays are not connected.
     int rowMidY = (rowRc.top + rowRc.bottom) / 2;
     RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
                      rowRc.left + Dpi(7) + Dpi(48), rowMidY + Dpi(20) };
@@ -2060,15 +2174,35 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     // next to the miniature.
     RECT nameRc = { glyphRc.right + Dpi(8), rowMidY - Dpi(20) - Dpi(2),
                     rowRc.right - Dpi(10), rowMidY + Dpi(20) - Dpi(2) };
-    // Availability is read off the name itself: a profile whose
-    // displays are not all connected is dimmed, not flagged by
-    // a lone dot at the row's end that explains nothing. The
-    // glyph already shows which of its displays are missing,
-    // and the Load button's state carries the rest.
-    D2DDrawText(rt, card.name, nameRc, nameFmt,
+    // A profile that cannot fully load carries an icon in a
+    // fixed slot at the row's right end: the DisconnectDisplay
+    // glyph in the warning colour. An earlier version spelled
+    // the state out in words ("N not connected"), but a text
+    // badge is as wide as its wording - at the default window
+    // size it ellipsised itself and crushed the name beside it
+    // to "p...". The icon slot is always the same Dpi(24) wide,
+    // so the name keeps the rest of the row, and the state
+    // reads at a glance. The dimming stays as a second cue, and
+    // the miniature shows which displays are the missing ones.
+    int missing = (int)card.displays.size() - availCount;
+    bool showMissingIcon = !card.isPresent && missing > 0;
+    if (showMissingIcon)
+        nameRc.right = rowRc.right - Dpi(10) - Dpi(24) - Dpi(6);
+    D2DDrawText(rt, SanitizeDisplayName(card.name), nameRc, nameFmt,
                 allAvailable ? colors.text : colors.textDim,
                 DWRITE_TEXT_ALIGNMENT_LEADING);
     if (nameFmt) nameFmt->Release();
+    if (showMissingIcon) {
+        IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(16),
+            DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+        RECT iconRc = { rowRc.right - Dpi(10) - Dpi(24),
+                        rowMidY - Dpi(12),
+                        rowRc.right - Dpi(10),
+                        rowMidY + Dpi(12) };
+        D2DDrawText(rt, L"\uEA14", iconRc, iconFmt,
+                    colors.monitorDraggedBorder);
+        if (iconFmt) iconFmt->Release();
+    }
     D2DEnd();
 }
 
