@@ -942,11 +942,27 @@ static void DrawScreenStar(ID2D1RenderTarget* rt, float cx, float cy,
 // own line (it ellipsizes in place). The index rides in a corner
 // badge, and the primary display takes the primary palette and a
 // star badge - shapes, not text suffixes.
+// The canvas tile's name size for a tile of this inner height:
+// the compact tier for short tiles, a sixth of the height (capped)
+// for tall ones, the base size between. One arrangement shares
+// one size (see DrawMonitorLayout); this is the per-tile fallback
+// and the tier the shared size is derived from.
+static float TileNameSizeForInnerH(int innerH) {
+    if (innerH < Dpi(56)) return (float)Dpi(10);
+    if (innerH >= Dpi(80)) {
+        int sz = innerH / 6;
+        if (sz > Dpi(18)) sz = Dpi(18);
+        return (float)sz;
+    }
+    return (float)Dpi(13);
+}
+
 static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                             const std::wstring& name, LONG width, LONG height,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
-                            COLORREF textColor, COLORREF dimColor) {
+                            COLORREF textColor, COLORREF dimColor,
+                            float nameSizeOverride = 0.0f) {
     float radius = (float)Dpi(13);
     RECT scr = box;
     if (frameWidth == 0) {
@@ -987,13 +1003,17 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // the number chip sits at the bottom-right so the two
         // lines at the top-left never collide with it.
         bool compact = innerH < Dpi(56);
-        float nameSize = (float)Dpi(13);
-        if (innerH >= Dpi(80)) {
-            int sz = innerH / 6;
-            if (sz > Dpi(18)) sz = Dpi(18);
-            nameSize = (float)sz;
+        float nameSize = TileNameSizeForInnerH(innerH);
+        if (nameSizeOverride > 0.0f) {
+            // One size for the whole arrangement, chosen by the
+            // caller from the median tile, so neighbouring tiles
+            // stop mixing sizes (a row of 1440p/1080p/720p tiles
+            // previously drew its names at 18, 13 and 10 in the
+            // same view). The compact tier follows the shared
+            // size, not this tile's own height.
+            nameSize = nameSizeOverride;
+            compact = nameSizeOverride < (float)Dpi(13);
         }
-        if (compact) nameSize = (float)Dpi(10);
         IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
             DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
         IDWriteTextFormat* resFmt = D2DTextFormat(
@@ -1077,7 +1097,7 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
     float nameSize = (float)Dpi(14);
     if (innerH >= Dpi(90)) {
         int sz = innerH / 6;
-        if (sz > Dpi(21)) sz = Dpi(21);
+        if (sz > Dpi(18)) sz = Dpi(18);  // same cap as the main stage
         nameSize = (float)sz;
     }
     IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
@@ -2257,7 +2277,11 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     // tiles independently to fill the pane; that filled the space
     // but stretched a 16:9 display into a near-square, so the shape
     // stopped identifying the display.)
-    int index = 0;
+    // Tile boxes first, so the arrangement can pick ONE name size
+    // for all its tiles: the tier of the median tile height. (Per-
+    // tile sizing drew a mixed row at several sizes at once.)
+    std::vector<RECT> boxes;
+    boxes.reserve(g_currentDisplays.size());
     for (auto& d : g_currentDisplays) {
         RECT boxRc;
         boxRc.left   = offX + (int)std::lround((d.x - minX) * scale);
@@ -2266,12 +2290,28 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         boxRc.bottom = offY + (int)std::lround((d.y + d.height - minY) * scale);
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
+        boxes.push_back(boxRc);
+    }
+    float uniformNameSize = 0.0f;
+    if (!boxes.empty()) {
+        std::vector<int> innerHs;
+        for (auto& b : boxes)
+            innerHs.push_back((b.bottom - b.top) - Dpi(3) - Dpi(8));
+        std::sort(innerHs.begin(), innerHs.end());
+        uniformNameSize = TileNameSizeForInnerH(
+            innerHs[innerHs.size() / 2]);
+    }
+
+    int index = 0;
+    for (auto& d : g_currentDisplays) {
+        RECT boxRc = boxes[index];
         bool isPrimary = (d.x == 0 && d.y == 0);
         D2DShadow(rt, boxRc, (float)Dpi(7));
         DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
-                        0, false, isPrimary, colors.text, colors.textDim);
+                        0, false, isPrimary, colors.text, colors.textDim,
+                        uniformNameSize);
         index++;
     }
     D2DEnd();
