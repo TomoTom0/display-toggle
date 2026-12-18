@@ -73,6 +73,86 @@ void SnapGaps(std::vector<MonitorPos>& monitors, int threshold) {
     }
 }
 
+bool RectsShareEdgeSegment(const MonitorPos& a, const MonitorPos& b) {
+    LONG yOverlap = std::min(a.y + a.height, b.y + b.height) - std::max(a.y, b.y);
+    if (yOverlap > 0 && (a.x + a.width == b.x || b.x + b.width == a.x)) return true;
+    LONG xOverlap = std::min(a.x + a.width, b.x + b.width) - std::max(a.x, b.x);
+    if (xOverlap > 0 && (a.y + a.height == b.y || b.y + b.height == a.y)) return true;
+    return false;
+}
+
+static bool RectsOverlapArea(const MonitorPos& a, const MonitorPos& b) {
+    return a.x < b.x + b.width && b.x < a.x + a.width &&
+           a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+void EnsureConnectedToGroup(std::vector<MonitorPos>& monitors, size_t index) {
+    if (index >= monitors.size()) return;
+    MonitorPos self = monitors[index];
+    if (self.width <= 0 || self.height <= 0) return;
+    for (size_t j = 0; j < monitors.size(); j++) {
+        if (j == index || monitors[j].width <= 0) continue;
+        if (RectsShareEdgeSegment(self, monitors[j])) return;
+    }
+    // Detached: find the cheapest slide (Manhattan length) that lands
+    // in edge-segment contact with some other monitor. Landings that
+    // would overlap a third monitor are rejected.
+    long long bestCost = -1;
+    LONG bestDx = 0, bestDy = 0;
+    for (size_t j = 0; j < monitors.size(); j++) {
+        if (j == index || monitors[j].width <= 0) continue;
+        const MonitorPos& o = monitors[j];
+        for (int cand = 0; cand < 2; cand++) {
+            LONG dx = 0, dy = 0;
+            if (cand == 0) {
+                // Attach to o's left or right side (x contact), then
+                // shift in y only if the projections do not overlap.
+                dx = (self.x + self.width / 2 <= o.x + o.width / 2)
+                     ? (o.x - (self.x + self.width))
+                     : ((o.x + o.width) - self.x);
+                LONG overlap = std::min(self.y + self.height, o.y + o.height)
+                             - std::max(self.y, o.y);
+                if (overlap <= 0) {
+                    if (self.y + self.height <= o.y) dy = o.y - (self.y + self.height) + 1;
+                    else if (self.y >= o.y + o.height) dy = (o.y + o.height) - self.y - 1;
+                }
+            } else {
+                // Attach to o's top or bottom side (y contact), then
+                // shift in x only if the projections do not overlap.
+                dy = (self.y + self.height / 2 <= o.y + o.height / 2)
+                     ? (o.y - (self.y + self.height))
+                     : ((o.y + o.height) - self.y);
+                LONG overlap = std::min(self.x + self.width, o.x + o.width)
+                             - std::max(self.x, o.x);
+                if (overlap <= 0) {
+                    if (self.x + self.width <= o.x) dx = o.x - (self.x + self.width) + 1;
+                    else if (self.x >= o.x + o.width) dx = (o.x + o.width) - self.x - 1;
+                }
+            }
+            MonitorPos moved = self;
+            moved.x += dx;
+            moved.y += dy;
+            if (!RectsShareEdgeSegment(moved, o)) continue;
+            bool bad = false;
+            for (size_t k = 0; k < monitors.size(); k++) {
+                if (k == index || monitors[k].width <= 0) continue;
+                if (RectsOverlapArea(moved, monitors[k])) { bad = true; break; }
+            }
+            if (bad) continue;
+            long long cost = std::abs((long long)dx) + std::abs((long long)dy);
+            if (bestCost < 0 || cost < bestCost) {
+                bestCost = cost;
+                bestDx = dx;
+                bestDy = dy;
+            }
+        }
+    }
+    if (bestCost >= 0) {
+        monitors[index].x += bestDx;
+        monitors[index].y += bestDy;
+    }
+}
+
 void MakePrimaryDisplay(std::vector<MonitorPos>& monitors, size_t index) {
     if (index >= monitors.size()) return;
     LONG dx = monitors[index].x;

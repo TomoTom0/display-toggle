@@ -1725,6 +1725,33 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         SnapMonitor(*state, state->dragIndex);
 
+        // A drop that leaves the tile detached from every other
+        // monitor commits a position the OS silently re-anchors when
+        // the layout is applied (measured on soyo, 2026-12-19, via
+        // both editor Apply and profile Load: dropped/stored at
+        // (6498,1054), applied at (6160,1047)), so the editor would
+        // show and save a layout Load can never reproduce. Slide the
+        // tile into edge contact instead, so the model only holds
+        // positions that apply as shown.
+        {
+            std::vector<MonitorPos> pos;
+            std::vector<int> posIndex;
+            for (int i = 0; i < (int)state->monitorRects.size(); i++) {
+                auto& r = state->monitorRects[i];
+                if (!r.isActive) continue;
+                pos.push_back({ r.x, r.y, r.width, r.height });
+                posIndex.push_back(i);
+            }
+            for (int i = 0; i < (int)posIndex.size(); i++) {
+                if (posIndex[i] == state->dragIndex) {
+                    EnsureConnectedToGroup(pos, (size_t)i);
+                    state->monitorRects[state->dragIndex].x = pos[i].x;
+                    state->monitorRects[state->dragIndex].y = pos[i].y;
+                    break;
+                }
+            }
+        }
+
         state->dragIndex = -1;
         ReleaseCapture();
         InvalidateRect(hwnd, NULL, TRUE);
