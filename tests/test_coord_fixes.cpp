@@ -112,6 +112,62 @@ TEST(make_primary_noop_cases) {
     ASSERT_EQ(m[1].x, 1920);
 }
 
+// --- EnsureConnectedToGroup: detached editor drops are re-anchored by the OS ---
+
+TEST(share_edge_segment_cases) {
+    MonitorPos a{0, 0, 1920, 1080};
+    ASSERT_TRUE(RectsShareEdgeSegment(a, {1920, 100, 1280, 720}));   // right edge, partial
+    ASSERT_TRUE(RectsShareEdgeSegment(a, {100, 1080, 1280, 720}));  // bottom edge, partial
+    ASSERT_FALSE(RectsShareEdgeSegment(a, {1920, 1080, 1280, 720})); // corner point only
+    ASSERT_FALSE(RectsShareEdgeSegment(a, {2000, 0, 1280, 720}));   // gap
+    ASSERT_FALSE(RectsShareEdgeSegment(a, {1900, 0, 1280, 720}));   // overlap is not touch
+}
+
+TEST(ensure_connected_slides_detached_into_contact) {
+    // The measured soyo case: a tile dropped right of the group with
+    // vertical overlap was applied slid back in -x only, y preserved.
+    std::vector<MonitorPos> m = {
+        {4480, 195, 1680, 1050},
+        {6498, 1054, 1280, 720},
+    };
+    EnsureConnectedToGroup(m, 1);
+    ASSERT_EQ(m[1].x, 6160);
+    ASSERT_EQ(m[1].y, 1054);
+    ASSERT_TRUE(RectsShareEdgeSegment(m[1], m[0]));
+}
+
+TEST(ensure_connected_noop_when_attached) {
+    // The strict-grid position: a 5px edge-segment contact along the
+    // top edge is a real attachment and must not move.
+    std::vector<MonitorPos> m = {
+        {0, 0, 2560, 1440},
+        {2555, 1440, 1280, 720},
+    };
+    EnsureConnectedToGroup(m, 1);
+    ASSERT_EQ(m[1].x, 2555);
+    ASSERT_EQ(m[1].y, 1440);
+}
+
+TEST(ensure_connected_diagonal_gets_segment_contact) {
+    std::vector<MonitorPos> m = {
+        {0, 0, 1920, 1080},
+        {3000, 2000, 1280, 720},
+    };
+    EnsureConnectedToGroup(m, 1);
+    ASSERT_TRUE(RectsShareEdgeSegment(m[1], m[0]));
+    ASSERT_FALSE(m[1].x < m[0].x + m[0].width && m[0].x < m[1].x + m[1].width &&
+                 m[1].y < m[0].y + m[0].height && m[0].y < m[1].y + m[1].height);
+}
+
+TEST(ensure_connected_corner_only_is_fixed) {
+    std::vector<MonitorPos> m = {
+        {0, 0, 1920, 1080},
+        {1920, 1080, 1280, 720},  // meets the group at one point only
+    };
+    EnsureConnectedToGroup(m, 1);
+    ASSERT_TRUE(RectsShareEdgeSegment(m[1], m[0]));
+}
+
 int main() {
     printf("\n[IsValidProfileName - audit]\n");
     RUN_TEST(valid_name_rejects_separators);
@@ -134,6 +190,13 @@ int main() {
     printf("\n[MakePrimaryDisplay - feature]\n");
     RUN_TEST(make_primary_shifts_layout);
     RUN_TEST(make_primary_noop_cases);
+
+    printf("\n[EnsureConnectedToGroup - editor]\n");
+    RUN_TEST(share_edge_segment_cases);
+    RUN_TEST(ensure_connected_slides_detached_into_contact);
+    RUN_TEST(ensure_connected_noop_when_attached);
+    RUN_TEST(ensure_connected_diagonal_gets_segment_contact);
+    RUN_TEST(ensure_connected_corner_only_is_fixed);
 
     TEST_SUMMARY();
     return g_testsFailed > 0 ? 1 : 0;

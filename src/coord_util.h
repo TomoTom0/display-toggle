@@ -40,6 +40,23 @@ void NormalizePositions(std::vector<MonitorPos>& monitors);
 // Snap edges within threshold pixels (close gaps between monitors)
 void SnapGaps(std::vector<MonitorPos>& monitors, int threshold = 50);
 
+// True when two monitor rects touch along an edge segment of positive
+// length (a shared part of a common edge line). Meeting at a single
+// corner point does not count.
+bool RectsShareEdgeSegment(const MonitorPos& a, const MonitorPos& b);
+
+// If monitors[index] touches no other monitor along an edge segment,
+// slide it by the smallest translation that makes it share an edge
+// segment with one of the others, without overlapping any of them.
+// A fully detached monitor is silently re-anchored by the OS when a
+// layout is applied (measured on soyo, 2026-12-19: dropped at
+// (6498,1054), applied at (6160,1047) - slid into contact, the other
+// coordinate preserved), so a detached position can never be
+// reproduced by Load. Keeping editor positions attached keeps the
+// shown/stored layout applicable. No-op when the index is out of
+// range or the monitor already touches the group.
+void EnsureConnectedToGroup(std::vector<MonitorPos>& monitors, size_t index);
+
 // Ensure at least one monitor covers position (0,0) - primary display requirement
 void EnsurePrimaryDisplay(std::vector<MonitorPos>& monitors);
 
