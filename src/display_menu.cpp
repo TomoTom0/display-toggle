@@ -199,7 +199,7 @@ static HWND CreateIconBtn(HWND parent, const wchar_t* text, int id, int x, int y
 static const wchar_t* ButtonGlyph(int id) {
     switch (id) {
     case IDC_BTN_SAVE:    return L"\uE74E";  // Save
-    case IDC_BTN_LOAD:    return L"\uE8E5";  // Open file
+    case IDC_BTN_LOAD:    return L"\uE896";  // Download (load onto this machine)
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
     case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
     case IDC_BTN_ADV:     return L"\uE713";  // Setting
@@ -845,6 +845,16 @@ struct EditorState {
     int selectedIndex = -1;
     int dragOffsetX = 0;
     int dragOffsetY = 0;
+    // While dragging, the tile is tracked in UI coordinates and
+    // painted there; the display coordinates are committed once,
+    // on release. Routing every mouse move through display space
+    // and back (two truncating conversions at editor scale, where
+    // one UI pixel spans several display pixels) made the tile
+    // hesitate and jump instead of following the cursor.
+    bool dragHasUiPos = false;
+    int dragUiX = 0;
+    int dragUiY = 0;
+    RECT dragPrevRect = { 0, 0, 0, 0 };  // last painted drag rect
 };
 
 static void CalcEditorBounds(EditorState& state) {
@@ -1047,11 +1057,28 @@ static void DrawScreenStar(ID2D1RenderTarget* rt, float cx, float cy,
 // own line (it ellipsizes in place). The index rides in a corner
 // badge, and the primary display takes the primary palette and a
 // star badge - shapes, not text suffixes.
+// The canvas tile's name size for a tile of this inner height:
+// the compact tier for short tiles, a sixth of the height (capped)
+// for tall ones, the base size between. One arrangement shares
+// one size (see DrawMonitorLayout); this is the per-tile fallback
+// and the tier the shared size is derived from.
+static float TileNameSizeForInnerH(int innerH) {
+    if (innerH < Dpi(56)) return (float)Dpi(10);
+    if (innerH >= Dpi(80)) {
+        int sz = innerH / 6;
+        if (sz > Dpi(18)) sz = Dpi(18);
+        return (float)sz;
+    }
+    return (float)Dpi(13);
+}
+
 static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                             const std::wstring& name, LONG width, LONG height,
                             COLORREF screenColor, COLORREF frameColor,
                             int frameWidth, bool dashed, bool isPrimary,
-                            COLORREF textColor, COLORREF dimColor) {
+                            COLORREF textColor, COLORREF dimColor,
+                            float nameSizeOverride = 0.0f,
+                            bool unavailable = false) {
     float radius = (float)Dpi(13);
     RECT scr = box;
     if (frameWidth == 0) {
@@ -1083,6 +1110,16 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         inner.right -= bez;
         inner.bottom -= Dpi(8);
         D2DFillGradientRounded(rt, inner, (float)Dpi(5), grad.top, grad.bottom);
+        if (unavailable) {
+            // This display is in the profile but not connected, so
+            // the profile cannot load as-is - and the stage has to
+            // say that on the display itself, not only through the
+            // Load button being disabled. Frost the screen with the
+            // stage's ground colour so its own colours wash out,
+            // and mark it again after the text is on (below).
+            D2DFillRounded(rt, inner, (float)Dpi(5),
+                BlendColor(tcols.stageTop, tcols.stageBottom, 0.5), 0.55f);
+        }
 
         int innerH = inner.bottom - inner.top;
         // The name and the resolution identify the display, so
@@ -1092,13 +1129,17 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         // the number chip sits at the bottom-right so the two
         // lines at the top-left never collide with it.
         bool compact = innerH < Dpi(56);
-        float nameSize = (float)Dpi(13);
-        if (innerH >= Dpi(80)) {
-            int sz = innerH / 6;
-            if (sz > Dpi(18)) sz = Dpi(18);
-            nameSize = (float)sz;
+        float nameSize = TileNameSizeForInnerH(innerH);
+        if (nameSizeOverride > 0.0f) {
+            // One size for the whole arrangement, chosen by the
+            // caller from the median tile, so neighbouring tiles
+            // stop mixing sizes (a row of 1440p/1080p/720p tiles
+            // previously drew its names at 18, 13 and 10 in the
+            // same view). The compact tier follows the shared
+            // size, not this tile's own height.
+            nameSize = nameSizeOverride;
+            compact = nameSizeOverride < (float)Dpi(13);
         }
-        if (compact) nameSize = (float)Dpi(10);
         IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
             DWRITE_FONT_WEIGHT_SEMI_BOLD, L"Segoe UI Variable Display");
         IDWriteTextFormat* resFmt = D2DTextFormat(
@@ -1111,7 +1152,8 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
         nameRc.bottom = nameRc.top + (int)nameSize + (compact ? Dpi(2) : Dpi(3));
         D2DDrawText(rt, name, nameRc, nameFmt, RGB(255, 255, 255),
                     DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    unavailable ? 0.8f : 1.0f);
         {
             std::wstring res = std::to_wstring(width) + L"x" +
                                std::to_wstring(height);
@@ -1122,7 +1164,8 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
             resRc.bottom = resRc.top + (compact ? Dpi(11) : Dpi(15));
             D2DDrawText(rt, res, resRc, resFmt, RGB(255, 255, 255),
                         DWRITE_TEXT_ALIGNMENT_LEADING,
-                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, 0.85f);
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        unavailable ? 0.6f : 0.85f);
         }
         if (nameFmt) nameFmt->Release();
         if (resFmt) resFmt->Release();
@@ -1153,6 +1196,41 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                            (float)(box.top + Dpi(15)), (float)Dpi(12),
                            RGB(245, 183, 49));
         }
+        if (unavailable) {
+            // A dashed outline over the bezel and, on tiles big
+            // enough to carry it, a centred "Not connected" pill:
+            // the frost alone could still be read as a colour
+            // variant of a live display.
+            ID2D1StrokeStyle* dash = nullptr;
+            if (g_d2dFactory) {
+                g_d2dFactory->CreateStrokeStyle(
+                    D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT,
+                        D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                        D2D1_LINE_JOIN_MITER, 10.0f,
+                        D2D1_DASH_STYLE_DASH, 0.0f),
+                    nullptr, 0, &dash);
+            }
+            D2DStrokeRounded(rt, box, brad, RGB(255, 255, 255), 1.5f,
+                             0.9f, dash);
+            if (dash) dash->Release();
+            if ((box.right - box.left) >= Dpi(120) &&
+                (box.bottom - box.top) >= Dpi(64)) {
+                IDWriteTextFormat* ncFmt = D2DTextFormat((float)Dpi(10),
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD);
+                float tw = D2DMeasureText(ncFmt, L"Not connected");
+                int pw = (int)(tw + 0.5f) + Dpi(16);
+                int ph = Dpi(19);
+                int cx = (inner.left + inner.right) / 2;
+                int cy = (inner.top + inner.bottom) / 2;
+                RECT pill = { cx - pw / 2, cy - ph / 2,
+                              cx - pw / 2 + pw, cy - ph / 2 + ph };
+                D2DFillRounded(rt, pill, (float)Dpi(9),
+                               RGB(24, 24, 30), 0.55f);
+                D2DDrawText(rt, L"Not connected", pill, ncFmt,
+                            RGB(255, 255, 255));
+                if (ncFmt) ncFmt->Release();
+            }
+        }
         return;
     } else {
         // The editor's bezel tile: frame-colour body, screen inset.
@@ -1182,7 +1260,7 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
     float nameSize = (float)Dpi(14);
     if (innerH >= Dpi(90)) {
         int sz = innerH / 6;
-        if (sz > Dpi(21)) sz = Dpi(21);
+        if (sz > Dpi(18)) sz = Dpi(18);  // same cap as the main stage
         nameSize = (float)sz;
     }
     IDWriteTextFormat* nameFmt = D2DTextFormat(nameSize,
@@ -1298,6 +1376,13 @@ static void DrawEditorLayout(HWND hwnd, HDC hdc, EditorState& state) {
         int mh = (int)(mr.height * state.scale);
 
         bool isDragged = (state.dragIndex == (int)i);
+        if (isDragged && state.dragHasUiPos) {
+            // Mid-drag the tile lives at the cursor, in UI space;
+            // its display coordinates are committed on release.
+            tl.x = state.dragUiX;
+            tl.y = state.dragUiY;
+            state.dragPrevRect = { tl.x, tl.y, tl.x + mw, tl.y + mh };
+        }
         bool isSelected = (state.selectedIndex == (int)i);
         bool isPrimary = (mr.x == 0 && mr.y == 0);
         COLORREF bgColor, borderColor;
@@ -1554,6 +1639,10 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (mx >= tl.x && mx <= tl.x + mw && my >= tl.y && my <= tl.y + mh) {
                 state->dragIndex = i;
                 state->selectedIndex = i;
+                state->dragHasUiPos = true;
+                state->dragUiX = tl.x;
+                state->dragUiY = tl.y;
+                state->dragPrevRect = { tl.x, tl.y, tl.x + mw, tl.y + mh };
                 state->dragOffsetX = mx - tl.x;
                 state->dragOffsetY = my - tl.y;
                 SetCapture(hwnd);
@@ -1589,23 +1678,43 @@ static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         int mx = (int)(short)LOWORD(lParam);
         int my = (int)(short)HIWORD(lParam);
 
-        int targetUIX = mx - state->dragOffsetX;
-        int targetUIY = my - state->dragOffsetY;
-        POINT newDispPos = UIToDisplay(*state, targetUIX, targetUIY);
+        // Track the cursor in UI space only. The display position
+        // is committed on release; converting on every move (and
+        // repainting the whole window each time) is what made the
+        // drag trail behind the cursor and advance in jumps.
+        state->dragUiX = mx - state->dragOffsetX;
+        state->dragUiY = my - state->dragOffsetY;
+        state->dragHasUiPos = true;
 
-        state->monitorRects[state->dragIndex].x = newDispPos.x;
-        state->monitorRects[state->dragIndex].y = newDispPos.y;
-
-        InvalidateRect(hwnd, NULL, TRUE);
+        auto& mr = state->monitorRects[state->dragIndex];
+        int mw = (int)(mr.width * state->scale);
+        int mh = (int)(mr.height * state->scale);
+        RECT next = { state->dragUiX, state->dragUiY,
+                      state->dragUiX + mw, state->dragUiY + mh };
+        RECT dirty = state->dragPrevRect;
+        UnionRect(&dirty, &dirty, &next);
+        InflateRect(&dirty, Dpi(8), Dpi(8));
+        InvalidateRect(hwnd, &dirty, TRUE);
         return 0;
     }
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE: {
-        if (state) state->dragIndex = -1;
+        if (state) {
+            state->dragIndex = -1;
+            state->dragHasUiPos = false;
+        }
         break;
     }
     case WM_LBUTTONUP: {
         if (!state || state->dragIndex < 0) break;
+
+        // Commit the drop position to display coordinates, once.
+        if (state->dragHasUiPos) {
+            POINT disp = UIToDisplay(*state, state->dragUiX, state->dragUiY);
+            state->monitorRects[state->dragIndex].x = disp.x;
+            state->monitorRects[state->dragIndex].y = disp.y;
+        }
+        state->dragHasUiPos = false;
 
         SnapMonitor(*state, state->dragIndex);
 
@@ -2391,7 +2500,19 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
     // tiles independently to fill the pane; that filled the space
     // but stretched a 16:9 display into a near-square, so the shape
     // stopped identifying the display.)
-    int index = 0;
+    // Tile boxes first, so the arrangement can pick ONE name size
+    // for all its tiles: the tier of the median tile height. (Per-
+    // tile sizing drew a mixed row at several sizes at once.)
+    std::vector<RECT> boxes;
+    boxes.reserve(g_currentDisplays.size());
+    // When a saved profile is on the stage, mark the displays it
+    // cannot reach: the same per-display matching the rail cards
+    // use, so the stage and the rail never disagree about which
+    // displays are missing.
+    std::vector<char> stageAvail;
+    if (!g_isPresentSelected)
+        stageAvail = PerDisplayAvailable(g_currentDisplays, g_presentDisplays);
+
     for (auto& d : g_currentDisplays) {
         RECT boxRc;
         boxRc.left   = offX + (int)std::lround((d.x - minX) * scale);
@@ -2400,12 +2521,29 @@ static void DrawMonitorLayout(HWND hwnd, HDC hdc) {
         boxRc.bottom = offY + (int)std::lround((d.y + d.height - minY) * scale);
         if (boxRc.right - boxRc.left < 2) boxRc.right = boxRc.left + 2;
         if (boxRc.bottom - boxRc.top < 2) boxRc.bottom = boxRc.top + 2;
+        boxes.push_back(boxRc);
+    }
+    float uniformNameSize = 0.0f;
+    if (!boxes.empty()) {
+        std::vector<int> innerHs;
+        for (auto& b : boxes)
+            innerHs.push_back((b.bottom - b.top) - Dpi(3) - Dpi(8));
+        std::sort(innerHs.begin(), innerHs.end());
+        uniformNameSize = TileNameSizeForInnerH(
+            innerHs[innerHs.size() / 2]);
+    }
+
+    int index = 0;
+    for (auto& d : g_currentDisplays) {
+        RECT boxRc = boxes[index];
         bool isPrimary = (d.x == 0 && d.y == 0);
+        bool unavailable = index < (int)stageAvail.size() && !stageAvail[index];
         D2DShadow(rt, boxRc, (float)Dpi(7));
         DrawMonitorTile(rt, boxRc, index, d.friendlyName, d.width, d.height,
                         isPrimary ? colors.monitorPrimary : colors.monitorActive,
                         isPrimary ? colors.monitorPrimaryBorder : colors.monitorActiveBorder,
-                        0, false, isPrimary, colors.text, colors.textDim);
+                        0, false, isPrimary, colors.text, colors.textDim,
+                        uniformNameSize, unavailable);
         index++;
     }
     D2DEnd();
@@ -4006,7 +4144,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // Load application icon
     g_hIconApp = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP));
     g_hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP),
-                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR | LR_SHARED);
+                                   IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON),
+                                   LR_DEFAULTCOLOR | LR_SHARED);
 
     // Main window class
     WNDCLASSEXW wc = {};
