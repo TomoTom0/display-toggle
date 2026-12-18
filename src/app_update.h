@@ -22,6 +22,12 @@ struct AppUpdateResult {
 // Uses Package.CheckUpdateAvailabilityAsync.
 AppUpdateResult CheckForAppUpdate();
 
+// The installed package's version (e.g. L"0.2.1.0"), read from the
+// package identity. Returns an empty string when the process has no
+// package identity (plain exe run). A property read only; safe to
+// call from a UI thread.
+std::wstring GetInstalledAppVersion();
+
 // Apply the pending update through the package's App Installer
 // association. interactive=true goes through
 // RequestAddPackageByAppInstallerFileAsync (the App Installer UI

@@ -55,10 +55,9 @@
 #define IDM_EDIT_COPY         2005
 #define IDM_EDIT_RENAME       2006
 #define IDM_EDIT_DELETE       2007
-#define IDM_ADV_GENERATE      2008
-#define IDM_ADV_OPEN_BIN      2009
 #define IDM_ADV_HISTORY       2010
 #define IDM_ADV_CHECK_UPDATE  2015
+#define IDM_APP_VERSION       2016
 
 // Editor IDs
 #define IDC_EDITOR_APPLY      5001
@@ -78,6 +77,7 @@
 // Update dialog IDs and worker-thread completion messages
 #define IDC_UPDATE_TEXT       6001
 #define IDC_UPDATE_APPLY      6002
+#define IDC_UPDATE_RELEASES   6003
 #define WM_UPDATE_CHECK_DONE  (WM_APP + 41)
 #define WM_UPDATE_APPLY_DONE  (WM_APP + 42)
 
@@ -202,7 +202,7 @@ static const wchar_t* ButtonGlyph(int id) {
     case IDC_BTN_LOAD:    return L"\uE896";  // Download (load onto this machine)
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
     case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
-    case IDC_BTN_ADV:     return L"\uE713";  // Setting
+    case IDC_BTN_ADV:     return L"\uE700";  // GlobalNavButton (opens the app menu)
     case IDC_BTN_MIN:     return L"\uE921";  // ChromeMinimize
     case IDC_BTN_MAX:     return L"\uE922";  // ChromeMaximize
     case IDC_BTN_CLOSE:   return L"\uE8BB";  // ChromeClose
@@ -2453,16 +2453,22 @@ static void ShowHeaderPopup(HWND hwnd) {
     GetWindowRect(g_hBtnAdv, &rc);
     HMENU hPopup = CreatePopupMenu();
     AppendMenuW(hPopup, MF_STRING, IDC_BTN_REFRESH, L"Refresh");
-    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hPopup, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save New");
-    AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hPopup, MF_STRING, IDM_ADV_GENERATE, L"Generate individual exe");
-    AppendMenuW(hPopup, MF_STRING, IDM_ADV_OPEN_BIN, L"Open bin folder");
+    AppendMenuW(hPopup, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save new profile");
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hPopup, MF_STRING, IDM_ADV_HISTORY, L"History");
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hPopup, MF_STRING, IDM_ADV_CHECK_UPDATE, L"Check for updates");
-    TrackPopupMenu(hPopup, TPM_RIGHTALIGN | TPM_TOPALIGN, rc.right, rc.bottom, 0, hwnd, NULL);
+    // The installed version sits greyed at the foot of the menu (the
+    // usual About position). A loose (unpackaged) exe has no version
+    // to state, so the item is omitted there.
+    std::wstring version = GetInstalledAppVersion();
+    if (!version.empty()) {
+        AppendMenuW(hPopup, MF_STRING | MF_GRAYED, IDM_APP_VERSION,
+                    (L"Version " + version).c_str());
+    }
+    // Drop straight down from the button with the left edges aligned,
+    // the same convention as the Edit split button's dropdown.
+    TrackPopupMenu(hPopup, TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, 0, hwnd, NULL);
     DestroyMenu(hPopup);
 }
 
@@ -2957,6 +2963,7 @@ static LRESULT CALLBACK NameInputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 struct UpdateDialogState {
     HWND hText = nullptr;
     HWND hApply = nullptr;
+    HWND hReleases = nullptr;
 };
 
 static void StartUpdateCheck(HWND hDlg) {
@@ -2990,6 +2997,12 @@ static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         state->hApply = CreateBtn(hwnd, L"Update now", IDC_UPDATE_APPLY,
                                   Dpi(170), Dpi(100), Dpi(110), Dpi(32));
         ShowWindow(state->hApply, SW_HIDE);
+        // Shown when the in-app check cannot serve this installation
+        // (no .appinstaller association, or the check failed): the
+        // releases page is the update path there.
+        state->hReleases = CreateBtn(hwnd, L"Releases page", IDC_UPDATE_RELEASES,
+                                     Dpi(140), Dpi(100), Dpi(140), Dpi(32));
+        ShowWindow(state->hReleases, SW_HIDE);
         CreateBtn(hwnd, L"Close", IDCANCEL, Dpi(292), Dpi(100), Dpi(100), Dpi(32));
         StartUpdateCheck(hwnd);
         return 0;
@@ -3011,23 +3024,30 @@ static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                    r->currentVersion + L".";
             break;
         case UpdateCheckOutcome::Available:
-            text = L"An update is available for version " +
+            text = L"A newer version is available. You are on version " +
                    r->currentVersion + L".";
             ShowWindow(state->hApply, SW_SHOW);
             EnableWindow(state->hApply, TRUE);
             break;
         case UpdateCheckOutcome::Required:
-            text = L"An update is available for version " + r->currentVersion +
-                   L" and is required by the update policy.";
+            text = L"A newer version is available and is required by the "
+                   L"update policy. You are on version " +
+                   r->currentVersion + L".";
             ShowWindow(state->hApply, SW_SHOW);
             EnableWindow(state->hApply, TRUE);
             break;
         case UpdateCheckOutcome::NotPackaged:
-            text = L"Update checks are only available in the packaged "
-                   L"(MSIX) version installed from the .appinstaller file.";
+            text = L"Update checks are not available for this installation "
+                   L"(it was not installed from the .appinstaller file). "
+                   L"The latest version is on the releases page.";
+            ShowWindow(state->hReleases, SW_SHOW);
+            EnableWindow(state->hReleases, TRUE);
             break;
         case UpdateCheckOutcome::Failed:
-            text = L"Update check failed: " + r->message;
+            text = L"Update check failed: " + r->message +
+                   L" You can also check the releases page.";
+            ShowWindow(state->hReleases, SW_SHOW);
+            EnableWindow(state->hReleases, TRUE);
             break;
         }
         SetWindowTextW(state->hText, text.c_str());
@@ -3056,6 +3076,11 @@ static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                                L"and relaunches the app.");
                 StartUpdateApply(hwnd);
             }
+            return 0;
+        case IDC_UPDATE_RELEASES:
+            ShellExecuteW(NULL, L"open",
+                          L"https://github.com/TomoTom0/display-toggle/releases/latest",
+                          NULL, NULL, SW_SHOWNORMAL);
             return 0;
         case IDCANCEL:
             DestroyWindow(hwnd);
@@ -3967,19 +3992,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
-        // --- Advanced: Generate ---
-        case IDM_ADV_GENERATE:
-            if (MessageBoxW(hwnd, L"Generate launchers?", L"Confirm", MB_YESNO) == IDYES) {
-                int r = GenerateLaunchers();
-                if (r != 0) ReportError(L"Generation failed");
-                else SetStatus(L"Launchers generated");
-            }
-            return 0;
-        // --- Advanced: Open bin ---
-        case IDM_ADV_OPEN_BIN:
-            ShellExecuteW(NULL, L"explore", L"bin\\individual", NULL, NULL, SW_SHOWNORMAL);
-            SetStatus(L"Opened bin/individual/ folder");
-            return 0;
         // --- Advanced: History ---
         case IDM_ADV_HISTORY: {
             EnableWindow(g_hMainWnd, FALSE);

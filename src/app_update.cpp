@@ -74,6 +74,15 @@ bool TryAppInstallerInfo(AppUpdateResult& result, Package const& package,
 
 }  // namespace
 
+std::wstring GetInstalledAppVersion() {
+    try {
+        InitApartment();
+        return FormatVersion(Package::Current().Id().Version());
+    } catch (...) {
+        return L"";
+    }
+}
+
 AppUpdateResult CheckForAppUpdate() {
     AppUpdateResult result;
     try {
