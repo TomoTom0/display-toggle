@@ -4010,7 +4010,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // Load application icon
     g_hIconApp = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP));
     g_hIconSm = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP),
-                                   IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR | LR_SHARED);
+                                   IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON),
+                                   LR_DEFAULTCOLOR | LR_SHARED);
 
     // Main window class
     WNDCLASSEXW wc = {};
