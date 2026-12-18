@@ -1845,8 +1845,8 @@ static void DrawArrangementGlyph(ID2D1RenderTarget* rt, const RECT& area,
             // 1px stroke in the pale inactive-border colour all but
             // vanished on the glass, so a missing display read as a
             // stray faint box instead of as a display that is not
-            // there. The card's "not connected" count spells the
-            // state out; this keeps the picture legible.
+            // there. The card's disconnect icon flags the state;
+            // this keeps the picture legible.
             D2DStrokeRounded(rt, tr, (float)Dpi(3),
                              colors.textDim, 1.5f);
         }
@@ -2006,8 +2006,9 @@ static void FillPanelGlass(ID2D1RenderTarget* rt, const RECT& rc) {
 }
 
 // Draws one profile card (owner-drawn listbox item): the profile's
-// arrangement as a miniature, its name beneath, and a status dot
-// (green: everything available; amber: some displays missing).
+// arrangement as a miniature, its name beside it, and, when some
+// of its displays are not connected, a disconnect icon in a fixed
+// slot at the row's right end.
 static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     RECT rc = dis->rcItem;
     const auto& colors = ThemeGetColors();
@@ -2037,7 +2038,8 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     }
 
     // A rail row: the profile's arrangement miniature on the left,
-    // its name beside it, the availability dot at the right end.
+    // its name beside it, a disconnect icon at the right end
+    // when some of its displays are not connected.
     int rowMidY = (rowRc.top + rowRc.bottom) / 2;
     RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
                      rowRc.left + Dpi(7) + Dpi(48), rowMidY + Dpi(20) };
@@ -2056,35 +2058,34 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     // next to the miniature.
     RECT nameRc = { glyphRc.right + Dpi(8), rowMidY - Dpi(20) - Dpi(2),
                     rowRc.right - Dpi(10), rowMidY + Dpi(20) - Dpi(2) };
-    // A profile that cannot fully load says so in words at the
-    // row's right end: how many of its displays are not connected.
-    // Dimming the name alone (the previous signal) is easy to miss
-    // and says nothing about which state the profile is in; the
-    // count is explicit, and the miniature shows which displays
-    // are the missing ones. The dimming stays as a second cue.
+    // A profile that cannot fully load carries an icon in a
+    // fixed slot at the row's right end: the DisconnectDisplay
+    // glyph in the warning colour. An earlier version spelled
+    // the state out in words ("N not connected"), but a text
+    // badge is as wide as its wording - at the default window
+    // size it ellipsised itself and crushed the name beside it
+    // to "p...". The icon slot is always the same Dpi(24) wide,
+    // so the name keeps the rest of the row, and the state
+    // reads at a glance. The dimming stays as a second cue, and
+    // the miniature shows which displays are the missing ones.
     int missing = (int)card.displays.size() - availCount;
-    IDWriteTextFormat* badgeFmt = nullptr;
-    std::wstring badge;
-    if (!card.isPresent && missing > 0) {
-        badge = std::to_wstring(missing) + L" not connected";
-        badgeFmt = D2DTextFormat((float)Dpi(10),
-            DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        float bw = D2DMeasureText(badgeFmt, badge);
-        nameRc.right = rowRc.right - Dpi(10) - (int)(bw + 0.5f) - Dpi(6);
-        if (nameRc.right < nameRc.left + Dpi(20))
-            nameRc.right = nameRc.left + Dpi(20);
-    }
+    bool showMissingIcon = !card.isPresent && missing > 0;
+    if (showMissingIcon)
+        nameRc.right = rowRc.right - Dpi(10) - Dpi(24) - Dpi(6);
     D2DDrawText(rt, SanitizeDisplayName(card.name), nameRc, nameFmt,
                 allAvailable ? colors.text : colors.textDim,
                 DWRITE_TEXT_ALIGNMENT_LEADING);
     if (nameFmt) nameFmt->Release();
-    if (badgeFmt) {
-        RECT badgeRc = { nameRc.right + Dpi(6), nameRc.top,
-                         rowRc.right - Dpi(10), nameRc.bottom };
-        D2DDrawText(rt, badge, badgeRc, badgeFmt,
-                    colors.monitorDraggedBorder,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING);
-        badgeFmt->Release();
+    if (showMissingIcon) {
+        IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(16),
+            DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
+        RECT iconRc = { rowRc.right - Dpi(10) - Dpi(24),
+                        rowMidY - Dpi(12),
+                        rowRc.right - Dpi(10),
+                        rowMidY + Dpi(12) };
+        D2DDrawText(rt, L"\uEA14", iconRc, iconFmt,
+                    colors.monitorDraggedBorder);
+        if (iconFmt) iconFmt->Release();
     }
     D2DEnd();
 }
