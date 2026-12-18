@@ -1,6 +1,12 @@
 #include <windows.h>
 
-// Application icon
+// Application icon. The numeric id must be defined here, in the
+// .rc itself: display_menu.cpp loads the icon as MAKEINTRESOURCEW(101),
+// and without this define the resource compiler stores the group
+// under the string name "IDI_APP" instead of id 101, so LoadIconW
+// returns NULL and every window ends up with no icon at all (the
+// taskbar then falls back to a generic / package icon).
+#define IDI_APP 101
 IDI_APP ICON "app.ico"
 
 // Manifest (per-monitor DPI v2 + common controls)
