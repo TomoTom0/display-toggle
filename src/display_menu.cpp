@@ -2524,7 +2524,8 @@ static void AppendMenuItem(HMENU hMenu, UINT id, const wchar_t* text,
     HBITMAP bmp = CreateMenuGlyphBitmap(glyph,
         grayed ? GetSysColor(COLOR_GRAYTEXT) : GetSysColor(COLOR_MENUTEXT));
     if (!bmp) return;
-    MENUITEMINFOW mii = { sizeof(mii) };
+    MENUITEMINFOW mii = {};
+    mii.cbSize = sizeof(mii);
     mii.fMask = MIIM_BITMAP;
     mii.hbmpItem = bmp;
     if (SetMenuItemInfoW(hMenu, id, FALSE, &mii)) {
@@ -3304,7 +3305,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HWND tipBtns[3] = { g_hBtnSave, g_hBtnLoad, g_hBtnEdit };
             const wchar_t* tipText[3] = { L"Save", L"Load", L"Edit" };
             for (int i = 0; i < 3; i++) {
-                TOOLINFOW ti = { sizeof(TOOLINFOW) };
+                TOOLINFOW ti = {};
+                ti.cbSize = sizeof(TOOLINFOW);
                 ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
                 ti.hwnd = hwnd;
                 ti.uId = (UINT_PTR)tipBtns[i];
