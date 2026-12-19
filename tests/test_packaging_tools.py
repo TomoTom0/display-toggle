@@ -1,4 +1,6 @@
-"""Unit tests for the packaging tools (make-appinstaller.py / set-version.py).
+"""Unit tests for the packaging tools and the one-file installer.
+
+(make-appinstaller.py / set-version.py / Install-EasyDisplaySwitcher.bat)
 
 Run from the repository root:
 
@@ -7,7 +9,10 @@ Run from the repository root:
 These are platform-independent: they only exercise XML generation and
 version rewriting, never MakeAppx/signtool.
 """
+import base64
+import hashlib
 import importlib.util
+import re
 import sys
 import tempfile
 import unittest
@@ -163,6 +168,86 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(
             set_version.manifest_version(manifest), (0, 2, 0, 0)
+        )
+
+
+# --- Install-EasyDisplaySwitcher.bat (the one-file installer) ---
+#
+# Each check below pins a failure that actually shipped in
+# December 2026 and was only caught on a PC where the signing
+# certificate was not already trusted (the test machine had both
+# certificates registered, so none of them reproduced there):
+#   * the embedded certificate was a different "CN=Muse Test"
+#     certificate than the one signing the MSIX (0x800B0109);
+#   * the file used LF line endings and a certutil decode step,
+#     which failed on the user's PC;
+#   * an echo inside an if-block contained parentheses, which
+#     cmd.exe parses as the end of the block, aborting the script
+#     after the install step.
+
+# Thumbprint of the certificate that actually signs the released
+# MSIX (measured with Get-AuthenticodeSignature on v0.3.1,
+# 2026-12-20). If the signing certificate is ever rotated, update
+# this pin and the bat's embedded certificate + EXPECTED together.
+SIGNING_CERT_THUMBPRINT = "81DAF56B77936EE9886D44DBAB7561A1B3AFD57B"
+
+
+class InstallBatTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bat_path = ROOT / "packaging" / "Install-EasyDisplaySwitcher.bat"
+        cls.raw = cls.bat_path.read_bytes()
+        cls.text = cls.raw.decode("ascii")
+
+    def test_crlf_line_endings_only(self):
+        # cmd.exe parses LF-only batch files unreliably.
+        self.assertNotIn(b"\r\r", self.raw)
+        self.assertEqual(self.raw.count(b"\n"), self.raw.count(b"\r\n"))
+        self.assertGreater(self.raw.count(b"\r\n"), 0)
+
+    def test_embedded_certificate_is_the_signing_certificate(self):
+        match = re.search(r"\$b64 = '([A-Za-z0-9+/=]+)'", self.text)
+        self.assertIsNotNone(match, "embedded certificate not found")
+        der = base64.b64decode(match.group(1), validate=True)
+        thumbprint = hashlib.sha1(der).hexdigest().upper()
+        self.assertEqual(thumbprint, SIGNING_CERT_THUMBPRINT)
+        self.assertIn(b"Muse Test", der)
+        expected = re.search(r'set "EXPECTED=([0-9A-F]+)"', self.text)
+        self.assertIsNotNone(expected, "EXPECTED thumbprint not found")
+        self.assertEqual(expected.group(1), SIGNING_CERT_THUMBPRINT)
+
+    def test_no_certutil_decode(self):
+        # The certutil decode path failed on a real PC; the decode
+        # is PowerShell [Convert]::FromBase64String.
+        self.assertNotIn("certutil", self.text.lower())
+        self.assertIn("FromBase64String", self.text)
+
+    def test_no_parentheses_in_echo_inside_if_blocks(self):
+        # cmd.exe ends a parenthesized block at the first ")" it
+        # sees while pre-parsing, even inside an echo line, and
+        # then executes the rest of the line as a command.
+        depth = 0
+        for lineno, line in enumerate(self.text.splitlines(), 1):
+            stripped = line.strip()
+            if depth > 0 and stripped.lower().startswith("echo "):
+                self.assertNotIn(
+                    "(", stripped, f"line {lineno}: {stripped!r}"
+                )
+                self.assertNotIn(
+                    ")", stripped, f"line {lineno}: {stripped!r}"
+                )
+            if stripped.endswith("("):
+                depth += 1
+            elif stripped == ")":
+                depth -= 1
+        self.assertEqual(depth, 0, "unbalanced parentheses in bat")
+
+    def test_installs_via_latest_appinstaller(self):
+        # One file, and it must register the update source by
+        # installing through the .appinstaller URL.
+        self.assertIn(
+            "releases/latest/download/EasyDisplaySwitcher.appinstaller",
+            self.text,
         )
 
 

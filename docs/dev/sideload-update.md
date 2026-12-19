@@ -108,8 +108,10 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
      自己署名証明書の信頼登録（Root / Trusted Publisher）、
      `.appinstaller` 経由のインストール、バージョン表示までを
      1回の実行で行います
-   - 以後: アプリ起動時に自動で更新が確認され、新しい Release が
-     出ていれば自動で更新されます
+   - 以後: アプリ起動時にバックグラウンドで更新が確認され、新しい
+     Release が出ていればメニューボタンにバッジが付きます。適用は
+     利用者がメニューの「Check updates」から選んだときだけ進みます
+     （自動では更新されません）
    - スクリプトを使わない場合は、手動でも同じことができます。
      証明書ファイル（`MuseTest.cer`、署名証明書の公開鍵）を
      管理者 PowerShell で登録し、`.appinstaller` を開きます
@@ -119,6 +121,31 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
      Import-Certificate -FilePath .\MuseTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
      Add-AppxPackage -AppInstallerFile "https://github.com/TomoTom0/display-toggle/releases/latest/download/EasyDisplaySwitcher.appinstaller"
      ```
+
+## リリース前の検証（配布物）
+
+2026-12-19〜20 に、アプリ本体ではなく配布物側の不具合が3件続けて
+出ました（`.appinstaller` の `OnLaunch` が起動を塞ぐ、bat に埋め込
+まれた証明書が署名者と別物、bat の LF 改行と certutil デコード、
+if ブロック内 echo の括弧で異常終了）。いずれも、証明書が登録済みの
+検証機では再現しませんでした。リリースのたびに次を確認します。
+
+1. `python3 -m unittest tests.test_packaging_tools` が通ること。
+   bat の CRLF、埋め込み証明書が署名者（サムプリント
+   `81DAF56B77936EE9886D44DBAB7561A1B3AFD57B`）と一致すること、
+   certutil を使わないこと、if ブロック内 echo に括弧が無いこと、
+   `.appinstaller` に `UpdateSettings` が無いことを固定しています
+2. 署名済み MSIX の署名者サムプリント
+   （`Get-AuthenticodeSignature`）が上記と一致すること。署名証明書を
+   入れ替えた場合は、bat の埋め込み証明書・`EXPECTED`・テストの
+   ピンを同時に更新すること
+3. Release 資産の bat が repo の
+   `packaging/Install-EasyDisplaySwitcher.bat` とバイト同一である
+   こと（ダウンロードし直してハッシュを比べる）
+4. bat の資産を差し替えたリリースでは、証明書未登録・パッケージ
+   未インストールの状態から、ダウンロードした資産の実物そのままで
+   インストールと起動まで通すこと。登録済みの検証機での成功は
+   この確認の代わりになりません
 
 ## アプリ内更新
 
