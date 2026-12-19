@@ -55,7 +55,7 @@ echo [3/4] Installing Easy Display Switcher (latest)...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Add-AppxPackage -AppInstallerFile 'https://github.com/TomoTom0/display-toggle/releases/latest/download/EasyDisplaySwitcher.appinstaller' -ErrorAction Stop } catch { Write-Host ('install error: ' + $_.Exception.Message); exit 1 }"
 if %errorlevel% neq 0 (
   echo FAILED at step 3/4: installing / updating the app package.
-  echo If the error says the app must be closed (0x80073D02), close Display Toggle and run this file again.
+  echo If the error mentions 0x80073D02, the app must be closed: close Display Toggle and run this file again.
   echo If it is a network error, check the internet connection and run this file again.
   pause
   exit /b 3
