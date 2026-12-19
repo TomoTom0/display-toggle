@@ -478,28 +478,57 @@ static void SetRoundedRegion(HWND hwnd, int w, int h, int radiusPx) {
 // runs at 96 DPI). Names get character ellipsis trimming, the
 // DirectWrite counterpart of the GDI DT_END_ELLIPSIS the layout
 // was built around. The caller releases the format.
+//
+// Formats are cached by (family, size, weight): creating one per
+// paint per item was a measurable part of the rail's repaint cost
+// (the profile rail alone made two per row). The cache keeps its
+// own reference and each call hands out one more, so the caller's
+// Release() is unchanged. Alignment is reset to the fresh-format
+// defaults on the way out because D2DDrawText sets it on the
+// shared object right before drawing.
 static IDWriteTextFormat* D2DTextFormat(
         float sizePx, DWRITE_FONT_WEIGHT weight,
         const wchar_t* family = L"Segoe UI Variable Text") {
     if (!D2DEnsure()) return nullptr;
+    struct FormatKey {
+        std::wstring family;
+        int sizeQ;  // size in quarter pixels
+        int weight;
+        bool operator<(const FormatKey& o) const {
+            if (family != o.family) return family < o.family;
+            if (sizeQ != o.sizeQ) return sizeQ < o.sizeQ;
+            return weight < o.weight;
+        }
+    };
+    static std::map<FormatKey, IDWriteTextFormat*> cache;
+    FormatKey key{ family, (int)(sizePx * 4.0f + 0.5f), (int)weight };
+    auto it = cache.find(key);
     IDWriteTextFormat* fmt = nullptr;
-    if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            sizePx, L"", &fmt)))
-        return nullptr;
-    IDWriteInlineObject* sign = nullptr;
-    auto signIt = g_ellipsisSigns.find(family);
-    if (signIt != g_ellipsisSigns.end()) {
-        sign = signIt->second;
-    } else if (SUCCEEDED(g_dwFactory->CreateEllipsisTrimmingSign(fmt, &sign)) &&
-               sign) {
-        g_ellipsisSigns[family] = sign;
+    if (it != cache.end()) {
+        fmt = it->second;
+    } else {
+        if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                sizePx, L"", &fmt)))
+            return nullptr;
+        IDWriteInlineObject* sign = nullptr;
+        auto signIt = g_ellipsisSigns.find(family);
+        if (signIt != g_ellipsisSigns.end()) {
+            sign = signIt->second;
+        } else if (SUCCEEDED(g_dwFactory->CreateEllipsisTrimmingSign(fmt, &sign)) &&
+                   sign) {
+            g_ellipsisSigns[family] = sign;
+        }
+        if (sign) {
+            DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            fmt->SetTrimming(&trim, sign);
+        }
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        cache[key] = fmt;
     }
-    if (sign) {
-        DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        fmt->SetTrimming(&trim, sign);
-    }
-    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    fmt->AddRef();
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     return fmt;
 }
 
@@ -2136,6 +2165,79 @@ static void FillRailGlass(ID2D1RenderTarget* rt, const RECT& rc, int spanH) {
     stops->Release();
 }
 
+// The rail glass rendered once into a bitmap, blitted per row.
+// FillRailGlass rebuilds the whole surface recipe on every call -
+// gradient stops, a gradient brush, three geometries and a
+// boolean intersection - and DrawProfileCard called it for every
+// row of every repaint: one full rail repaint measured ~68 ms
+// on soyo (31 rows, 158x318 rail), which is what made scrolling
+// the rail feel broken. The glass depends only on the surface
+// size and the three theme colours, so it is rendered once into
+// a compatible bitmap and each row blits its own slice; the
+// cache rebuilds when any of those inputs change (or the render
+// target is recreated).
+static ID2D1Bitmap* g_railGlassBmp = nullptr;
+static ID2D1RenderTarget* g_railGlassRT = nullptr;
+static float g_railGlassW = 0, g_railGlassH = 0;
+static COLORREF g_railGlassGlass = 0, g_railGlassTop = 0,
+                g_railGlassBottom = 0;
+
+static void FillRailGlassCached(ID2D1RenderTarget* rt, const RECT& rc,
+                                int spanH) {
+    const auto& colors = ThemeGetColors();
+    if (spanH <= 0) spanH = 1;
+    float surfW = rt->GetSize().width;
+    bool stale = !g_railGlassBmp || g_railGlassRT != rt ||
+        g_railGlassW != surfW || g_railGlassH != (float)spanH ||
+        g_railGlassGlass != colors.glass ||
+        g_railGlassTop != colors.stageTop ||
+        g_railGlassBottom != colors.stageBottom;
+    if (stale) {
+        if (g_railGlassBmp) {
+            g_railGlassBmp->Release();
+            g_railGlassBmp = nullptr;
+        }
+        ID2D1BitmapRenderTarget* brt = nullptr;
+        if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
+                D2D1::SizeF(surfW, (float)spanH), &brt)) && brt) {
+            brt->BeginDraw();
+            RECT full = { 0, 0, (LONG)(surfW + 0.5f), spanH };
+            FillRailGlass(brt, full, spanH);
+            brt->EndDraw();
+            brt->GetBitmap(&g_railGlassBmp);
+            brt->Release();
+        }
+        g_railGlassRT = rt;
+        g_railGlassW = surfW;
+        g_railGlassH = (float)spanH;
+        g_railGlassGlass = colors.glass;
+        g_railGlassTop = colors.stageTop;
+        g_railGlassBottom = colors.stageBottom;
+    }
+    if (!g_railGlassBmp) {
+        FillRailGlass(rt, rc, spanH);
+        return;
+    }
+    // A row can hang past the surface edge (the partially visible
+    // row at the rail's bottom, or at its top mid-scroll): clamp
+    // the source rectangle to the bitmap and shift the destination
+    // by the same amount, keeping the 1:1 mapping.
+    D2D1_RECT_F src = D2DRect(rc), dst = src;
+    if (src.left < 0) { dst.left -= src.left; src.left = 0; }
+    if (src.top < 0) { dst.top -= src.top; src.top = 0; }
+    if (src.right > g_railGlassW) {
+        dst.right -= (src.right - g_railGlassW);
+        src.right = g_railGlassW;
+    }
+    if (src.bottom > g_railGlassH) {
+        dst.bottom -= (src.bottom - g_railGlassH);
+        src.bottom = g_railGlassH;
+    }
+    if (src.right > src.left && src.bottom > src.top)
+        rt->DrawBitmap(g_railGlassBmp, dst, 1.0f,
+                       D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, src);
+}
+
 // The bottom toolbar's glass: the same recipe as the rail's -
 // the theme glass tinted toward the stage colours in a vertical
 // gradient - so the bar reads as the same frosted material
@@ -2180,20 +2282,54 @@ static void FillPanelGlass(ID2D1RenderTarget* rt, const RECT& rc) {
 // arrangement as a miniature, its name beside it, and, when some
 // of its displays are not connected, a disconnect icon in a fixed
 // slot at the row's right end.
+// One Begin/End pair for a whole listbox paint. The measured
+// breakdown of a card's repaint cost (soyo, 2026-12-20) put
+// ~2.3 ms in D2DBegin (BindDC) and ~1.5 ms in D2DEnd (the flush)
+// per row - more than everything the row actually draws. All
+// items of one listbox paint share the same DC and coordinate
+// space, so while the list's window proc has a paint bracketed
+// (g_cardBatchArmed), the first card binds the render target and
+// the rest draw into the open batch. The batch is closed from
+// the main window's WM_DRAWITEM handler, right after the last
+// card of the paint (see CloseCardBatchIfLast): the stock
+// listbox releases the paint DC in its EndPaint, and an EndDraw
+// after that fails with E_HANDLE and loses the whole batch -
+// closing late is not an option, which is also why the surface
+// outline is stroked into the batch at close time rather than
+// in a post-paint pass. Outside a bracketed paint each card
+// begins and ends its own batch, exactly as before.
+static ID2D1RenderTarget* g_cardBatchRT = nullptr;
+static HDC g_cardBatchDC = nullptr;
+static bool g_cardBatchArmed = false;
+static bool g_cardBatchWasOpen = false;
+
 static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     RECT rc = dis->rcItem;
     const auto& colors = ThemeGetColors();
     RECT listRc;
     GetClientRect(dis->hwndItem, &listRc);
-    ID2D1RenderTarget* rt = D2DBegin(dis->hDC, listRc);
-    if (!rt) return;
+    ID2D1RenderTarget* rt = nullptr;
+    bool ownBatch = true;
+    if (g_cardBatchArmed && g_cardBatchRT && g_cardBatchDC == dis->hDC) {
+        rt = g_cardBatchRT;
+        ownBatch = false;
+    } else {
+        rt = D2DBegin(dis->hDC, listRc);
+        if (!rt) return;
+        if (g_cardBatchArmed) {
+            g_cardBatchRT = rt;
+            g_cardBatchDC = dis->hDC;
+            g_cardBatchWasOpen = true;
+            ownBatch = false;
+        }
+    }
     // The rail is one glass surface: rows paint on the frosted
     // glass, and the selected row is a tinted rounded highlight
     // over it.
-    FillRailGlass(rt, rc, listRc.bottom);
+    FillRailGlassCached(rt, rc, listRc.bottom);
     int idx = (int)dis->itemID;
     if (idx < 0 || idx >= (int)g_profileCards.size()) {
-        D2DEnd();
+        if (ownBatch) D2DEnd();
         return;
     }
     const auto& card = g_profileCards[idx];
@@ -2278,7 +2414,43 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
                     colors.monitorDraggedBorder);
         if (iconFmt) iconFmt->Release();
     }
+    if (ownBatch) D2DEnd();
+}
+
+// Closes the shared card batch when the card just drawn is the
+// last one this paint will draw, and strokes the rail's rounded
+// outline into the batch (its place in the old post-paint pass).
+// "Last" is decided against the paint DC's clip box: the listbox
+// draws, in order, the visible items that intersect it, so when
+// no later visible item intersects it, no more cards are coming.
+// Runs inside the paint, while the DC is alive - see the batch
+// comment above for why the close cannot wait until after the
+// listbox's window proc returns.
+static void CloseCardBatchIfLast(const DRAWITEMSTRUCT* dis) {
+    if (!g_cardBatchRT) return;
+    RECT clip;
+    int cb = GetClipBox(dis->hDC, &clip);
+    if (cb == ERROR) return;  // cannot decide; the post-paint pass retries
+    HWND hList = dis->hwndItem;
+    RECT listRc;
+    GetClientRect(hList, &listRc);
+    if (cb != NULLREGION) {
+        int count = (int)SendMessageW(hList, LB_GETCOUNT, 0, 0);
+        for (int j = (int)dis->itemID + 1; j < count; j++) {
+            RECT ir;
+            if (SendMessageW(hList, LB_GETITEMRECT, j, (LPARAM)&ir) == LB_ERR)
+                break;
+            if (ir.top >= listRc.bottom) break;
+            RECT hit;
+            if (IntersectRect(&hit, &ir, &clip)) return;  // more cards coming
+        }
+    }
+    const auto& colors = ThemeGetColors();
+    D2DStrokeRounded(g_cardBatchRT, listRc, (float)Dpi(16),
+        BlendColor(colors.controlBorder, colors.glass, 0.45), 1.0f);
     D2DEnd();
+    g_cardBatchRT = nullptr;
+    g_cardBatchDC = nullptr;
 }
 
 // The profile list's own window proc. The stock listbox erases
@@ -2292,33 +2464,61 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
 static LRESULT CALLBACK ProfileListProc(HWND hwnd, UINT msg,
                                         WPARAM wParam, LPARAM lParam) {
     if (msg == WM_ERASEBKGND) {
+        // While a card batch is open on this DC the surface is
+        // being painted by the cards themselves (each starts with
+        // the glass); a second bind here would fight the batch.
+        // In the normal flow the erase precedes the items, so
+        // this only guards a re-entrant erase.
+        if (g_cardBatchRT && g_cardBatchDC == (HDC)wParam) return 1;
         HDC hdc = (HDC)wParam;
         RECT crc;
         GetClientRect(hwnd, &crc);
         if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
-            FillRailGlass(rt, crc, crc.bottom);
+            FillRailGlassCached(rt, crc, crc.bottom);
             D2DEnd();
         } else {
             FillRect(hdc, &crc, ThemeGetGlassBrush());
         }
         return 1;
     }
-    LRESULT r = CallWindowProcW(g_profileListOldProc, hwnd, msg,
-                                wParam, lParam);
     if (msg == WM_PAINT) {
-        HDC hdc = GetDC(hwnd);
+        // Bracket the stock paint so the cards share one
+        // Begin/End pair (see g_cardBatchArmed). The batch is
+        // normally closed by the main window's WM_DRAWITEM
+        // handler while the paint is still in flight; this pass
+        // only handles the leftovers: a batch somehow still open
+        // (closed here as a best effort), or a paint that drew no
+        // cards at all, which still needs the surface outline -
+        // drawn in its own small pass, as before the batching.
+        g_cardBatchArmed = true;
+        g_cardBatchWasOpen = false;
+        LRESULT r = CallWindowProcW(g_profileListOldProc, hwnd, msg,
+                                    wParam, lParam);
+        g_cardBatchArmed = false;
         RECT crc;
         GetClientRect(hwnd, &crc);
-        if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
-            const auto& colors = ThemeGetColors();
-            D2DStrokeRounded(rt, crc, (float)Dpi(16),
+        const auto& colors = ThemeGetColors();
+        if (g_cardBatchRT) {
+            D2DStrokeRounded(g_cardBatchRT, crc, (float)Dpi(16),
                 BlendColor(colors.controlBorder, colors.glass, 0.45),
                 1.0f);
             D2DEnd();
+            g_cardBatchRT = nullptr;
+            g_cardBatchDC = nullptr;
+        } else if (!g_cardBatchWasOpen) {
+            HDC hdc = GetDC(hwnd);
+            if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
+                D2DStrokeRounded(rt, crc, (float)Dpi(16),
+                    BlendColor(colors.controlBorder, colors.glass, 0.45),
+                    1.0f);
+                D2DEnd();
+            }
+            ReleaseDC(hwnd, hdc);
         }
-        ReleaseDC(hwnd, hdc);
+        return r;
     }
-    return r;
+    return CallWindowProcW(g_profileListOldProc, hwnd, msg,
+                           wParam, lParam);
 }
 
 static void RefreshProfileList() {
@@ -3700,6 +3900,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lParam;
         if (dis->CtlID == IDC_LIST_PROFILES) {
             DrawProfileCard(dis);
+            CloseCardBatchIfLast(dis);
             return TRUE;
         }
         if (dis->CtlType == ODT_BUTTON) {
