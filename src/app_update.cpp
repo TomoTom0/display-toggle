@@ -44,18 +44,60 @@ std::wstring HresultText(hresult const& hr) {
     return buf;
 }
 
+// The package identity probe runs exactly once per process and
+// the result is cached. Two reasons:
+//  - The identity cannot change while the process lives: an
+//    update replaces the package and the deployment ends the
+//    process, so re-probing can never learn anything new.
+//  - Repeating the probe is not safe in a process without
+//    package identity. Measured on soyo (2026-12-20, unpackaged
+//    build): the first Package::Current() throws hresult_error
+//    as designed, but a later call access-violates inside
+//    IPackageStatics::Current() (APPCRASH 0xc0000005 at the
+//    vtable call in the C++/WinRT consume layer, same fault
+//    offset on every run) instead of throwing. The header menu
+//    probed on every open through GetInstalledAppVersion(), so
+//    an unpackaged process died on a repeat menu open - and the
+//    startup check had usually spent the one safe call already.
+// The probe keeps the Package object itself, not just the flag:
+// the check/apply calls below work on it, and they run on
+// worker threads that initialise their own apartment as before.
+struct PackageIdentity {
+    bool hasIdentity = false;
+    Package package = nullptr;
+    std::wstring version;
+    int32_t probeHresult = 0;
+};
+
+const PackageIdentity& ProbePackageIdentity() {
+    static const PackageIdentity identity = [] {
+        PackageIdentity id;
+        try {
+            InitApartment();
+            id.package = Package::Current();
+            id.version = FormatVersion(id.package.Id().Version());
+            id.hasIdentity = true;
+        } catch (hresult_error const& e) {
+            id.probeHresult = e.code().value;
+        } catch (...) {
+        }
+        return id;
+    }();
+    return identity;
+}
+
 // Package::Current() throws when the process has no package
 // identity (plain exe run). Returns false in that case.
 bool TryCurrentPackage(AppUpdateResult& result, Package& out) {
-    try {
-        out = Package::Current();
-    } catch (hresult_error const& e) {
+    const PackageIdentity& id = ProbePackageIdentity();
+    if (!id.hasIdentity) {
         result.outcome = UpdateCheckOutcome::NotPackaged;
-        result.hresult = e.code().value;
+        result.hresult = id.probeHresult;
         result.message = L"No package identity (not running as an MSIX package).";
         return false;
     }
-    result.currentVersion = FormatVersion(out.Id().Version());
+    out = id.package;
+    result.currentVersion = id.version;
     return true;
 }
 
@@ -75,12 +117,11 @@ bool TryAppInstallerInfo(AppUpdateResult& result, Package const& package,
 }  // namespace
 
 std::wstring GetInstalledAppVersion() {
-    try {
-        InitApartment();
-        return FormatVersion(Package::Current().Id().Version());
-    } catch (...) {
-        return L"";
-    }
+    // The cached probe (see ProbePackageIdentity): the header
+    // menu asks on every open, and the raw statics call is not
+    // safe to repeat in a process without package identity.
+    const PackageIdentity& id = ProbePackageIdentity();
+    return id.hasIdentity ? id.version : L"";
 }
 
 AppUpdateResult CheckForAppUpdate() {
