@@ -2337,8 +2337,9 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     }
 
     // A rail row: the profile's arrangement miniature on the left,
-    // its name beside it, a disconnect icon at the right end
-    // when some of its displays are not connected.
+    // its name beside it. A profile that cannot fully load is
+    // shown without any icon: the name is dimmed and the
+    // miniature draws the missing displays as outlines only.
     int rowMidY = (rowRc.top + rowRc.bottom) / 2;
     RECT glyphRc = { rowRc.left + Dpi(7), rowMidY - Dpi(20),
                      rowRc.left + Dpi(7) + Dpi(48), rowMidY + Dpi(20) };
@@ -2364,35 +2365,18 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     // name was tried and rejected by the user (2026-12-20),
     // together with the other icon additions that traded text
     // information for new symbols.
-    // A profile that cannot fully load carries an icon in a
-    // fixed slot at the row's right end: the DisconnectDisplay
-    // glyph in the warning colour. An earlier version spelled
-    // the state out in words ("N not connected"), but a text
-    // badge is as wide as its wording - at the default window
-    // size it ellipsised itself and crushed the name beside it
-    // to "p...". The icon slot is always the same Dpi(24) wide,
-    // so the name keeps the rest of the row, and the state
-    // reads at a glance. The dimming stays as a second cue, and
-    // the miniature shows which displays are the missing ones.
-    int missing = (int)card.displays.size() - availCount;
-    bool showMissingIcon = !card.isPresent && missing > 0;
-    if (showMissingIcon)
-        nameRc.right = rowRc.right - Dpi(10) - Dpi(24) - Dpi(6);
+    // A profile that cannot fully load is carried by the
+    // dimmed name and by the miniature, which draws the
+    // missing displays as outlines only - not by an icon:
+    // a DisconnectDisplay glyph in a fixed slot at the row's
+    // right end was tried and rejected by the user
+    // (2026-12-20), as the other icon-for-state additions
+    // were. With no slot reserved, the name keeps the full
+    // width of the row.
     D2DDrawText(rt, SanitizeDisplayName(card.name), nameRc, nameFmt,
                 allAvailable ? colors.text : colors.textDim,
                 DWRITE_TEXT_ALIGNMENT_LEADING);
     if (nameFmt) nameFmt->Release();
-    if (showMissingIcon) {
-        IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(16),
-            DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
-        RECT iconRc = { rowRc.right - Dpi(10) - Dpi(24),
-                        rowMidY - Dpi(12),
-                        rowRc.right - Dpi(10),
-                        rowMidY + Dpi(12) };
-        D2DDrawText(rt, L"\uEA14", iconRc, iconFmt,
-                    colors.monitorDraggedBorder);
-        if (iconFmt) iconFmt->Release();
-    }
     if (ownBatch) D2DEnd();
 }
 
