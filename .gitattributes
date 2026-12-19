@@ -1,0 +1,3 @@
+# The one-file installer must ship byte-exact (CRLF) on every OS:
+# cmd.exe parses LF-only batch files unreliably.
+packaging/Install-EasyDisplaySwitcher.bat -text
