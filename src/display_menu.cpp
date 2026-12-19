@@ -1254,15 +1254,17 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
                            RGB(245, 183, 49));
         }
         if (unavailable) {
-            // A dashed outline over the bezel and, on tiles big
-            // enough to carry it, a centred disconnect medallion:
-            // the DisconnectDisplay glyph on a dark disc. The
-            // frost alone could still be read as a colour variant
-            // of a live display. An earlier version spelled the
-            // state out in a "Not connected" text pill; the icon
-            // says the same thing without words, at a size set by
-            // the tile rather than by the wording, and matches
-            // the rail row's disconnect icon.
+            // The not-connected treatment is the frost plus this
+            // dashed outline over the bezel - nothing overlaid on
+            // the tile. A centred disconnect medallion (the
+            // DisconnectDisplay glyph on a dark disc) was tried
+            // and rejected by the user (2026-12-20): a big icon
+            // stamped over the tile is the wrong register for a
+            // state the surface itself can carry. The frost dims
+            // the screen gradient and the name (drawn at reduced
+            // alpha above), the bezel goes dashed, and Load stays
+            // disabled; the rail row keeps its small end-slot
+            // icon for the same state.
             ID2D1StrokeStyle* dash = nullptr;
             if (g_d2dFactory) {
                 g_d2dFactory->CreateStrokeStyle(
@@ -1275,25 +1277,6 @@ static void DrawMonitorTile(ID2D1RenderTarget* rt, const RECT& box, int index,
             D2DStrokeRounded(rt, box, brad, RGB(255, 255, 255), 1.5f,
                              0.9f, dash);
             if (dash) dash->Release();
-            if ((box.right - box.left) >= Dpi(80) &&
-                (box.bottom - box.top) >= Dpi(48)) {
-                int cx = (inner.left + inner.right) / 2;
-                int cy = (inner.top + inner.bottom) / 2;
-                int disc = innerH / 3;
-                if (disc > Dpi(46)) disc = Dpi(46);
-                if (disc < Dpi(30)) disc = Dpi(30);
-                RECT discRc = { cx - disc / 2, cy - disc / 2,
-                                cx - disc / 2 + disc, cy - disc / 2 + disc };
-                D2DFillRounded(rt, discRc, (float)(disc / 2),
-                               RGB(24, 24, 30), 0.55f);
-                IDWriteTextFormat* ncFmt = D2DTextFormat(
-                    (float)(disc * 58 / 100),
-                    DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
-                D2DDrawText(rt, L"\uEA14", discRc, ncFmt,
-                            RGB(255, 255, 255), DWRITE_TEXT_ALIGNMENT_CENTER,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER, 0.95f);
-                if (ncFmt) ncFmt->Release();
-            }
         }
         return;
     } else {
@@ -2348,7 +2331,7 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
         // like one, so its special role was invisible. It now
         // carries a permanent faint accent tint (weaker than
         // the selection fill, so selection still reads on top
-        // of it) plus the live dot beside its name below.
+        // of it). The name is semibold as well (below).
         D2DFillRounded(rt, rowRc, (float)Dpi(10),
                        BlendColor(colors.accent, colors.glass, 0.92));
     }
@@ -2375,16 +2358,12 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     // next to the miniature.
     RECT nameRc = { glyphRc.right + Dpi(8), rowMidY - Dpi(20) - Dpi(2),
                     rowRc.right - Dpi(10), rowMidY + Dpi(20) - Dpi(2) };
-    if (card.isPresent) {
-        // The live dot: a filled accent disc at the name's left,
-        // the "this is the current arrangement" marker. The name
-        // shifts right to make room; nothing else about the row
-        // moves.
-        RECT dotRc = { nameRc.left, rowMidY - Dpi(4),
-                       nameRc.left + Dpi(8), rowMidY + Dpi(4) };
-        D2DFillEllipse(rt, dotRc, colors.accent);
-        nameRc.left += Dpi(14);
-    }
+    // The present row's role is carried by the tint above and
+    // the semibold name (the name format already picks semibold
+    // for it) - not by an added marker: a blue dot beside the
+    // name was tried and rejected by the user (2026-12-20),
+    // together with the other icon additions that traded text
+    // information for new symbols.
     // A profile that cannot fully load carries an icon in a
     // fixed slot at the row's right end: the DisconnectDisplay
     // glyph in the warning colour. An earlier version spelled
