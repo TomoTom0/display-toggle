@@ -45,7 +45,6 @@
 #define IDC_BTN_MIN           1017
 #define IDC_BTN_MAX           1018
 #define IDC_BTN_CLOSE         1019
-#define IDC_BTN_FAB           1020
 
 // Menu IDs
 #define IDM_EDIT_OVERWRITE    2011
@@ -96,7 +95,6 @@ static HWND g_hBtnAdv;
 static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
-static HWND g_hBtnFab;
 static HWND g_hTooltip;
 // The glass surfaces of the canvas design, set by WM_SIZE and
 // painted (or shadowed) in WM_PAINT: the header bar across the
@@ -172,7 +170,6 @@ static void ReapplyFonts() {
     if (g_hBtnMin) SendMessageW(g_hBtnMin, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnMax) SendMessageW(g_hBtnMax, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hBtnClose) SendMessageW(g_hBtnClose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    if (g_hBtnFab) SendMessageW(g_hBtnFab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     if (g_hTab) SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 }
 
@@ -205,7 +202,6 @@ static const wchar_t* ButtonGlyph(int id) {
                                              // arrow read as a file download,
                                              // not as loading a profile.
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
-    case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
     case IDC_BTN_ADV:     return L"\uE700";  // GlobalNavButton (opens the app menu)
     case IDC_BTN_MIN:     return L"\uE921";  // ChromeMinimize
     case IDC_BTN_MAX:     return L"\uE922";  // ChromeMaximize
@@ -649,7 +645,6 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     // on the window ground: no box of its own, just the glyph.
     bool chrome = (id == IDC_BTN_ADV || id == IDC_BTN_MIN ||
                    id == IDC_BTN_MAX || id == IDC_BTN_CLOSE);
-    bool fab = (id == IDC_BTN_FAB);
 
     COLORREF fill, txt, edge;
     if (disabled) {
@@ -663,13 +658,6 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
                        : colors.glass;
         txt = (pressed && id == IDC_BTN_CLOSE) ? RGB(255, 255, 255) : colors.text;
         edge = BlendColor(colors.controlBorder, colors.glass, 0.4);
-    } else if (fab) {
-        // The layout FAB: a solid accent disc floating on the
-        // stage, with a white glyph.
-        fill = pressed ? BlendColor(colors.accent, RGB(0, 0, 0), 0.18)
-                       : colors.accent;
-        txt = RGB(255, 255, 255);
-        edge = fill;
     } else if (accent) {
         // The canvas design's Save is a solid accent block with
         // white text.
@@ -683,15 +671,14 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         txt = colors.text;
         edge = colors.controlBorder;
     }
-    float radius = fab ? (float)Dpi(24)
-                       : (chrome ? (float)Dpi(8) : (float)Dpi(10));
+    float radius = chrome ? (float)Dpi(8) : (float)Dpi(10);
     // Paint the whole button rectangle with the surface it sits
     // on first. Only the rounded shape was painted before, so the
     // rectangle's corners kept whatever was underneath showing
     // through - a rectangular ghost around every button. (The
     // buttons also carry rounded window regions now, so the
     // corners outside the shape are not part of the window.)
-    D2DFillRectC(rt, rc, fab ? fill : colors.glass);
+    D2DFillRectC(rt, rc, colors.glass);
     if (!chrome) D2DShadow(rt, rc, radius);
     D2DFillRounded(rt, rc, radius, fill);
     if (!chrome) D2DStrokeRounded(rt, rc, radius, edge, 1.0f);
@@ -724,7 +711,7 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     const wchar_t* glyph = ButtonGlyph(id);
     if (id == IDC_BTN_MAX && g_hMainWnd && IsZoomed(g_hMainWnd))
         glyph = L"\uE923";  // ChromeRestore
-    IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(fab ? 18 : 12),
+    IDWriteTextFormat* iconFmt = D2DTextFormat((float)Dpi(12),
         DWRITE_FONT_WEIGHT_NORMAL, L"Segoe Fluent Icons");
     IDWriteTextFormat* labelFmt = D2DTextFormat((float)Dpi(13),
         DWRITE_FONT_WEIGHT_NORMAL);
@@ -2452,7 +2439,6 @@ static void SelectPresent() {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, FALSE);
     EnableWindow(g_hBtnEdit, FALSE);
-    EnableWindow(g_hBtnFab, FALSE);
 }
 
 static void SelectProfile(const std::wstring& name) {
@@ -2466,7 +2452,6 @@ static void SelectProfile(const std::wstring& name) {
     EnableWindow(g_hBtnSave, TRUE);
     EnableWindow(g_hBtnLoad, loadable);
     EnableWindow(g_hBtnEdit, TRUE);
-    EnableWindow(g_hBtnFab, TRUE);
 }
 
 // --- Popup menu item glyphs ---
@@ -3333,11 +3318,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         g_hDetailsList = CreateDetailsList(hwnd, IDC_DETAILS_LIST, 0, 0, 100, 100);
 
-        // The layout editor's FAB: created last so it floats
-        // above the layout pane (positioned in WM_SIZE at the
-        // pane's bottom-right corner).
-        g_hBtnFab = CreateIconBtn(hwnd, L"", IDC_BTN_FAB, 0, 0, 48, 48);
-
         // Initialize present state and profile list
         RefreshPresent();
         RefreshProfileList();
@@ -3568,22 +3548,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int layoutH = pillY - Dpi(12) - contentY;
         if (layoutH < Dpi(80)) layoutH = Dpi(80);
         MoveWindow(g_hLayout, rightX, contentY, rightW, layoutH, TRUE);
-        // The FAB floats at the layout pane's bottom-right
-        // corner - the layout editor lives on the layout, not
-        // inside a menu. Its right edge sits on the window's
-        // right line (W - PAD, the same line the toolbar's
-        // right end and the header's close button use), and
-        // its bottom edge on the stage's bottom line, one
-        // Dpi(12) gap above the toolbar - the pane's own
-        // inset no longer pushes it off both lines.
-        {
-            int fabSize = Dpi(48);
-            MoveWindow(g_hBtnFab, rightX + rightW - fabSize,
-                       contentY + layoutH - fabSize,
-                       fabSize, fabSize, TRUE);
-            SetRoundedRegion(g_hBtnFab, fabSize, fabSize, Dpi(24));
-            BringWindowToTop(g_hBtnFab);
-        }
 
         // === The toolbar pill along the bottom: the name ===
         // field, then Save / Load / Edit ending at the pill's
@@ -3852,12 +3816,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
-        // --- Layout FAB: opens the layout editor directly ---
-        case IDC_BTN_FAB: {
-            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDM_EDIT_LAYOUT, 0), 0);
-            return 0;
-        }
-        // --- Edit button (dropdown) ---
+        // --- Edit button (dropdown): the one edit entry. It ---
+        // carries the layout editor as its first item; there is
+        // no second pencil button (the stage's floating FAB,
+        // which wore the same U+E70F glyph and opened the
+        // editor directly, was removed - two entries with one
+        // icon for two different functions).
         case IDC_BTN_EDIT: {
             if (g_isPresentSelected) return 0;
             RECT rc;
@@ -3865,9 +3829,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             POINT pt = { rc.left, rc.bottom };
             HMENU hPopup = CreatePopupMenu();
             std::vector<HBITMAP> bitmaps;
+            AppendMenuItem(hPopup, IDM_EDIT_LAYOUT, L"Edit layout", L"\uE70F", false, bitmaps);
+            AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
             AppendMenuItem(hPopup, IDM_EDIT_OVERWRITE, L"Overwrite", L"\uE74E", false, bitmaps);
             AppendMenuItem(hPopup, IDM_EDIT_COPY, L"Copy...", L"\uE8C8", false, bitmaps);
-            AppendMenuItem(hPopup, IDM_EDIT_RENAME, L"Rename...", L"\uE70F", false, bitmaps);
+            AppendMenuItem(hPopup, IDM_EDIT_RENAME, L"Rename...", L"\uE8EC", false, bitmaps);
             AppendMenuItem(hPopup, IDM_EDIT_DELETE, L"Delete", L"\uE74D", false, bitmaps);
             AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
             AppendMenuItem(hPopup, IDM_EDIT_LOAD_IGNORE, L"Load (ignore name)", L"\uE8B5", false, bitmaps);
