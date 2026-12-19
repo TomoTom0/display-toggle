@@ -3,18 +3,22 @@ App Installer (.appinstaller) generator for sideloaded MSIX updates.
 
 Reads the package Identity (Name / Publisher / Version /
 ProcessorArchitecture) from an AppxManifest.xml and writes an
-.appinstaller file whose MainPackage entry matches it exactly, with
-UpdateSettings that check for updates on launch. Installing through
-the .appinstaller file (instead of the .msix directly) is what
-registers the package for automatic updates with Windows App
-Installer; see docs/dev/sideload-update.md.
+.appinstaller file whose MainPackage entry matches it exactly.
+The file deliberately carries NO UpdateSettings: an OnLaunch entry
+makes Windows App Installer put its own window in front of every
+launch while it checks (and, with a prompt, blocks the app until
+the update is dealt with). Update checks are the app's own job —
+it checks in the background at startup, badges its menu button,
+and applies only when the user asks from the menu. Installing
+through the .appinstaller file (instead of the .msix directly) is
+still what registers the update source with the package; see
+docs/dev/sideload-update.md.
 
 Usage:
     python make-appinstaller.py [--manifest AppxManifest.xml]
                                 [--output EasyDisplaySwitcher.appinstaller]
                                 [--appinstaller-uri URI]
                                 [--package-uri URI]
-                                [--hours-between-update-checks N]
 
 URIs default to the GitHub Releases "latest" URLs below and can be
 overridden per invocation or via the DT_APPINSTALLER_URI /
@@ -92,11 +96,8 @@ def read_identity(manifest_path):
     return attrs
 
 
-def build_appinstaller(identity, appinstaller_uri, package_uri,
-                       hours_between_update_checks=0):
+def build_appinstaller(identity, appinstaller_uri, package_uri):
     """Render the .appinstaller XML text for the given Identity."""
-    if hours_between_update_checks < 0:
-        raise ValueError("hours_between_update_checks must be >= 0")
     main_package = (
         f"    Name={quoteattr(identity['Name'])}\n"
         f"    Publisher={quoteattr(identity['Publisher'])}\n"
@@ -110,17 +111,12 @@ def build_appinstaller(identity, appinstaller_uri, package_uri,
         f"  Uri={quoteattr(appinstaller_uri)}>\n"
         "  <MainPackage\n"
         f"{main_package}\n"
-        "  <UpdateSettings>\n"
-        f'    <OnLaunch HoursBetweenUpdateChecks="{hours_between_update_checks}"'
-        ' ShowPrompt="true" />\n'
-        "    <AutomaticBackgroundTask />\n"
-        "  </UpdateSettings>\n"
         "</AppInstaller>\n"
     )
 
 
 def generate(manifest_path, output_path, appinstaller_uri=None,
-             package_uri=None, hours_between_update_checks=0):
+             package_uri=None):
     """Generate an .appinstaller file from a manifest. Returns Path."""
     appinstaller_uri = (
         appinstaller_uri
@@ -131,9 +127,7 @@ def generate(manifest_path, output_path, appinstaller_uri=None,
         package_uri or os.environ.get("DT_PACKAGE_URI") or DEFAULT_PACKAGE_URI
     )
     identity = read_identity(manifest_path)
-    text = build_appinstaller(
-        identity, appinstaller_uri, package_uri, hours_between_update_checks
-    )
+    text = build_appinstaller(identity, appinstaller_uri, package_uri)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(text, encoding="utf-8")
@@ -157,15 +151,12 @@ def main(argv=None):
         _arg_value(argv, "--output")
         or PROJECT_ROOT / "dist" / "msix" / "EasyDisplaySwitcher.appinstaller"
     )
-    hours_raw = _arg_value(argv, "--hours-between-update-checks")
-    hours = int(hours_raw) if hours_raw is not None else 0
     try:
         result = generate(
             manifest,
             output,
             appinstaller_uri=_arg_value(argv, "--appinstaller-uri"),
             package_uri=_arg_value(argv, "--package-uri"),
-            hours_between_update_checks=hours,
         )
     except (ValueError, ET.ParseError, OSError) as exc:
         print(f"ERROR: {exc}")

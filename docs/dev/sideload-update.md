@@ -18,10 +18,13 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
     Base64 で埋め込んであり、実行すると管理者へ昇格して証明書の
     信頼登録を行い、続けて `.appinstaller` の URL から最新版を
     インストールします。利用者が用意するファイルはこれ1つです
-- `.appinstaller` には `UpdateSettings` として「起動時に更新を確認
-  （`HoursBetweenUpdateChecks="0"`）」が入っています。この自動確認
-  は Windows（App Installer）が行います。これとは別に、アプリ内
-  から明示的に確認・適用する機能もあります（後述「アプリ内更新」）
+- `.appinstaller` に `UpdateSettings` は入れません。`OnLaunch` を
+  入れると、起動のたびに App Installer のウィンドウが前面に出て、
+  更新がある間はアプリの起動自体を塞ぎます（2026-12-19 に実機で
+  再現・確認した不具合）。更新確認はアプリ自身が行います: 起動後
+  にバックグラウンドで確認し（ウィンドウは出さない）、更新があれ
+  ばメニューボタンにバッジドットを付け、適用は利用者がメニュー
+  のダイアログから選んだときだけ進めます（後述「アプリ内更新」）
 - **初回インストールは必ず `.appinstaller` から行います。**
   `.msix` を直接インストールしたパッケージは更新先が登録されず、
   自動更新されません
@@ -119,17 +122,23 @@ Microsoft Store を介さなくても、MSIX を `.appinstaller` ファイル経
 
 ## アプリ内更新
 
-自動確認（Windows 側）とは別に、アプリの中から更新を確認し、
-あればその場で適用できます。実装は `src/app_update.cpp` で、
+更新確認と適用はアプリの中だけで完結します。Windows 側の自動
+確認（`OnLaunch`）は使いません。実装は `src/app_update.cpp` で、
 公式の App Installer API を使います。
 
-- **UI の入口**: ヘッダーの歯車メニュー →「Check for updates」。
+- **起動時の確認**: 起動直後にワーカースレッドで1回だけ確認し
+  ます。ウィンドウもプロンプトも出しません。結果はデータディ
+  レクトリの `update-status.txt` に毎回書き、更新がある場合だ
+  けメニューボタンにバッジドットが付きます（メニュー内の
+  「Check updates」のグリフもアクセント色になります）
+- **UI の入口**: ヘッダーのメニューボタン →「Check updates」。
   ダイアログが開いて確認が始まり、結果が表示されます。更新が
   ある場合は同じダイアログに「Update now」ボタンが出て、
   それを押すのが適用の確定操作です（確認は2段階）。適用は
-  `PackageManager.RequestAddPackageByAppInstallerFileAsync` で
-  行い、App Installer の画面が引き継いで、完了後に新しい
-  バージョンが起動します
+  `PackageManager.AddPackageByAppInstallerFileAsync`
+  （ForceTargetAppShutdown）で行い、App Installer の画面は
+  一切出ません。適用中はアプリが閉じます。失敗した場合は
+  ダイアログに理由と hresult が残り、黙って失敗しません
 - **確認だけの API**: `Package.CheckUpdateAvailabilityAsync()`。
   `.appinstaller` 経由でインストールされたパッケージ専用で、
   更新の有無（Available / Required / NoUpdates）を返します

@@ -85,12 +85,11 @@ class PackagingToolsTest(unittest.TestCase):
         self.assertEqual(
             main.get("Uri"), make_appinstaller.DEFAULT_PACKAGE_URI
         )
-        on_launch = root.find(
-            f"{{{APPINSTALLER_NS}}}UpdateSettings/"
-            f"{{{APPINSTALLER_NS}}}OnLaunch"
-        )
-        self.assertIsNotNone(on_launch)
-        self.assertEqual(on_launch.get("HoursBetweenUpdateChecks"), "0")
+        # No UpdateSettings at all: an OnLaunch entry makes App
+        # Installer front every launch with its own window. Update
+        # checks belong to the app (background check + menu badge).
+        self.assertIsNone(root.find(f"{{{APPINSTALLER_NS}}}UpdateSettings"))
+        self.assertIsNone(root.find(f".//{{{APPINSTALLER_NS}}}OnLaunch"))
 
     def test_uri_overrides(self):
         manifest = self.write_manifest()

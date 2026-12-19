@@ -36,4 +36,6 @@ std::wstring GetInstalledAppVersion();
 // ForceTargetAppShutdown. In the non-interactive case this process
 // is normally terminated by the deployment before the call returns;
 // a returned result with applied=true is the exception, not the rule.
+// The GUI's update dialog uses interactive=false: the App Installer
+// window is never part of the in-app flow.
 AppUpdateResult ApplyAppUpdate(bool interactive);
