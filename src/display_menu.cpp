@@ -2191,6 +2191,15 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
                        BlendColor(colors.accent, colors.glass, 0.84));
         D2DStrokeRounded(rt, rowRc, (float)Dpi(10),
                          BlendColor(colors.accent, colors.glass, 0.35), 1.0f);
+    } else if (card.isPresent) {
+        // The present row is not a saved profile - it is the
+        // live arrangement - and it used to be drawn exactly
+        // like one, so its special role was invisible. It now
+        // carries a permanent faint accent tint (weaker than
+        // the selection fill, so selection still reads on top
+        // of it) plus the live dot beside its name below.
+        D2DFillRounded(rt, rowRc, (float)Dpi(10),
+                       BlendColor(colors.accent, colors.glass, 0.92));
     }
 
     // A rail row: the profile's arrangement miniature on the left,
@@ -2207,13 +2216,24 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
                         !card.displays.empty();
 
     IDWriteTextFormat* nameFmt = D2DTextFormat((float)Dpi(13),
-        selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+        (selected || card.isPresent) ? DWRITE_FONT_WEIGHT_SEMI_BOLD
+                                     : DWRITE_FONT_WEIGHT_NORMAL);
     // The name shares the miniature's vertical box, nudged up a
     // touch: DirectWrite centres the line box, and the ink sits
     // below the line box's centre, so an unnudged name reads low
     // next to the miniature.
     RECT nameRc = { glyphRc.right + Dpi(8), rowMidY - Dpi(20) - Dpi(2),
                     rowRc.right - Dpi(10), rowMidY + Dpi(20) - Dpi(2) };
+    if (card.isPresent) {
+        // The live dot: a filled accent disc at the name's left,
+        // the "this is the current arrangement" marker. The name
+        // shifts right to make room; nothing else about the row
+        // moves.
+        RECT dotRc = { nameRc.left, rowMidY - Dpi(4),
+                       nameRc.left + Dpi(8), rowMidY + Dpi(4) };
+        D2DFillEllipse(rt, dotRc, colors.accent);
+        nameRc.left += Dpi(14);
+    }
     // A profile that cannot fully load carries an icon in a
     // fixed slot at the row's right end: the DisconnectDisplay
     // glyph in the warning colour. An earlier version spelled
