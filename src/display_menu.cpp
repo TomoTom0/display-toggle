@@ -97,6 +97,7 @@ static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
 static HWND g_hBtnFab;
+static HWND g_hTooltip;
 // The glass surfaces of the canvas design, set by WM_SIZE and
 // painted (or shadowed) in WM_PAINT: the header bar across the
 // top, the profile rail, and the details bar.
@@ -199,7 +200,10 @@ static HWND CreateIconBtn(HWND parent, const wchar_t* text, int id, int x, int y
 static const wchar_t* ButtonGlyph(int id) {
     switch (id) {
     case IDC_BTN_SAVE:    return L"\uE74E";  // Save
-    case IDC_BTN_LOAD:    return L"\uE896";  // Download (load onto this machine)
+    case IDC_BTN_LOAD:    return L"\uE8B5";  // Import: an arrow brought in,
+                                             // not down - the E896 download
+                                             // arrow read as a file download,
+                                             // not as loading a profile.
     case IDC_BTN_EDIT:    return L"\uE70F";  // Edit
     case IDC_BTN_FAB:     return L"\uE70F";  // Edit (layout FAB)
     case IDC_BTN_ADV:     return L"\uE700";  // GlobalNavButton (opens the app menu)
@@ -694,6 +698,12 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
     GetWindowTextW(dis->hwndItem, label, 64);
     bool hasLabel = label[0] != L'\0';
     bool chevron = (id == IDC_BTN_EDIT);
+    // The toolbar's three action buttons are icon-only: the
+    // caption stays on the window (it is the accessible name and
+    // the tooltip text) but is not painted. The Edit button keeps
+    // its dropdown chevron - that is part of the icon, not a label.
+    if (id == IDC_BTN_SAVE || id == IDC_BTN_LOAD || id == IDC_BTN_EDIT)
+        hasLabel = false;
 
     const wchar_t* glyph = ButtonGlyph(id);
     if (id == IDC_BTN_MAX && g_hMainWnd && IsZoomed(g_hMainWnd))
@@ -2443,33 +2453,122 @@ static void SelectProfile(const std::wstring& name) {
     EnableWindow(g_hBtnFab, TRUE);
 }
 
+// --- Popup menu item glyphs ---
+// A native popup item's icon is a bitmap (MENUITEMINFO hbmpItem).
+// The bitmap is rendered from the same Segoe Fluent Icons glyph
+// the owner-drawn buttons paint with: the glyph is drawn white on
+// black with GDI (which never writes the DIB's alpha channel),
+// then the luminance becomes the alpha and the colour is applied
+// premultiplied - the form menu bitmaps are expected in. Sized to
+// the menu's check area, so it scales with the menu's own DPI.
+
+static HBITMAP CreateMenuGlyphBitmap(const wchar_t* glyph, COLORREF color) {
+    if (!glyph || !glyph[0]) return nullptr;
+    LONG packed = GetMenuCheckMarkDimensions();
+    int w = LOWORD(packed), h = HIWORD(packed);
+    if (w <= 0 || h <= 0) return nullptr;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(nullptr);
+    if (!mem) return nullptr;
+    HBITMAP dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(mem);
+        return nullptr;
+    }
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, dib);
+    HFONT font = CreateFontW(-h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe Fluent Icons");
+    HFONT oldFont = font ? (HFONT)SelectObject(mem, font) : nullptr;
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, RGB(255, 255, 255));
+    RECT rc = { 0, 0, w, h };
+    DrawTextW(mem, glyph, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (oldFont) SelectObject(mem, oldFont);
+    if (font) DeleteObject(font);
+    SelectObject(mem, oldBmp);
+    DeleteDC(mem);
+    // Luminance -> alpha, tint applied premultiplied.
+    BYTE* px = (BYTE*)bits;
+    int r = GetRValue(color), g = GetGValue(color), b = GetBValue(color);
+    for (int i = 0; i < w * h; i++) {
+        BYTE* p = px + i * 4;
+        int a = p[0];
+        if (p[1] > a) a = p[1];
+        if (p[2] > a) a = p[2];
+        p[0] = (BYTE)(b * a / 255);
+        p[1] = (BYTE)(g * a / 255);
+        p[2] = (BYTE)(r * a / 255);
+        p[3] = (BYTE)a;
+    }
+    return dib;
+}
+
+// Appends one popup item carrying a glyph icon. The bitmap is
+// collected in `bitmaps`; the caller deletes them once the menu
+// is destroyed. A null glyph (or a failed render) leaves the item
+// text-only rather than failing the menu.
+static void AppendMenuItem(HMENU hMenu, UINT id, const wchar_t* text,
+                           const wchar_t* glyph, bool grayed,
+                           std::vector<HBITMAP>& bitmaps) {
+    AppendMenuW(hMenu, MF_STRING | (grayed ? MF_GRAYED : 0), id, text);
+    if (!glyph) return;
+    HBITMAP bmp = CreateMenuGlyphBitmap(glyph,
+        grayed ? GetSysColor(COLOR_GRAYTEXT) : GetSysColor(COLOR_MENUTEXT));
+    if (!bmp) return;
+    MENUITEMINFOW mii = {};
+    mii.cbSize = sizeof(mii);
+    mii.fMask = MIIM_BITMAP;
+    mii.hbmpItem = bmp;
+    if (SetMenuItemInfoW(hMenu, id, FALSE, &mii)) {
+        bitmaps.push_back(bmp);
+    } else {
+        DeleteObject(bmp);
+    }
+}
+
+static void DeleteMenuBitmaps(std::vector<HBITMAP>& bitmaps) {
+    for (HBITMAP b : bitmaps) DeleteObject(b);
+    bitmaps.clear();
+}
+
 // --- Header popup (the former menu bar's commands) ---
 // There is no menu bar: the window opens with its content. The
-// commands the menu bar held live behind the header's gear button
+// commands the menu bar held live behind the header's menu button
 // as a popup, under their existing command ids.
 
 static void ShowHeaderPopup(HWND hwnd) {
     RECT rc;
     GetWindowRect(g_hBtnAdv, &rc);
     HMENU hPopup = CreatePopupMenu();
-    AppendMenuW(hPopup, MF_STRING, IDC_BTN_REFRESH, L"Refresh");
-    AppendMenuW(hPopup, MF_STRING, IDM_EDIT_SAVE_NEW, L"Save new profile");
+    std::vector<HBITMAP> bitmaps;
+    AppendMenuItem(hPopup, IDC_BTN_REFRESH, L"Refresh", L"\uE72C", false, bitmaps);
+    AppendMenuItem(hPopup, IDM_EDIT_SAVE_NEW, L"Save profile", L"\uE74E", false, bitmaps);
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hPopup, MF_STRING, IDM_ADV_HISTORY, L"History");
+    AppendMenuItem(hPopup, IDM_ADV_HISTORY, L"History", L"\uE81C", false, bitmaps);
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hPopup, MF_STRING, IDM_ADV_CHECK_UPDATE, L"Check for updates");
+    AppendMenuItem(hPopup, IDM_ADV_CHECK_UPDATE, L"Check updates", L"\uE895", false, bitmaps);
     // The installed version sits greyed at the foot of the menu (the
     // usual About position). A loose (unpackaged) exe has no version
     // to state, so the item is omitted there.
     std::wstring version = GetInstalledAppVersion();
     if (!version.empty()) {
-        AppendMenuW(hPopup, MF_STRING | MF_GRAYED, IDM_APP_VERSION,
-                    (L"Version " + version).c_str());
+        AppendMenuItem(hPopup, IDM_APP_VERSION,
+                       (L"Version " + version).c_str(), L"\uE946", true, bitmaps);
     }
     // Drop straight down from the button with the left edges aligned,
     // the same convention as the Edit split button's dropdown.
     TrackPopupMenu(hPopup, TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, 0, hwnd, NULL);
     DestroyMenu(hPopup);
+    DeleteMenuBitmaps(bitmaps);
 }
 
 // --- Status bar window proc ---
@@ -3193,6 +3292,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hBtnLoad = CreateIconBtn(hwnd, L"Load", IDC_BTN_LOAD, 0, 0, 60, 26);
         g_hBtnEdit = CreateIconBtn(hwnd, L"Edit", IDC_BTN_EDIT, 0, 0, 65, 26);
 
+        // The three action buttons are icon-only, so their names
+        // are carried by tooltips instead (the window captions,
+        // which stay for accessibility, are the same words).
+        // TTF_SUBCLASS lets the tooltip control hook each button's
+        // mouse messages itself - no relaying in the main loop.
+        g_hTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+            hwnd, NULL, g_hInst, NULL);
+        if (g_hTooltip) {
+            HWND tipBtns[3] = { g_hBtnSave, g_hBtnLoad, g_hBtnEdit };
+            const wchar_t* tipText[3] = { L"Save", L"Load", L"Edit" };
+            for (int i = 0; i < 3; i++) {
+                TOOLINFOW ti = {};
+                ti.cbSize = sizeof(TOOLINFOW);
+                ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+                ti.hwnd = hwnd;
+                ti.uId = (UINT_PTR)tipBtns[i];
+                ti.lpszText = (LPWSTR)tipText[i];
+                SendMessageW(g_hTooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+            }
+        }
+
         g_hDetailsList = CreateDetailsList(hwnd, IDC_DETAILS_LIST, 0, 0, 100, 100);
 
         // The layout editor's FAB: created last so it floats
@@ -3464,8 +3586,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_panelRect = { pillX, pillY, pillRight, pillY + pillH };
         int btnRowY = pillY + (pillH - BTN_H) / 2;
         int btnGap = Dpi(6);
-        int btnW1 = Dpi(72);
-        int btnW2 = Dpi(80);
+        // Icon-only buttons: a square-ish pill for Save / Load,
+        // a wider one for Edit, which also carries its chevron.
+        int btnW1 = Dpi(40);
+        int btnW2 = Dpi(54);
         int buttonsW = btnW1 + btnGap + btnW1 + btnGap + btnW2;
         int buttonsX = pillRight - Dpi(12) - buttonsW;
         int fieldX = pillX + Dpi(12);
@@ -3724,14 +3848,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetWindowRect(g_hBtnEdit, &rc);
             POINT pt = { rc.left, rc.bottom };
             HMENU hPopup = CreatePopupMenu();
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_OVERWRITE, L"Overwrite Layout");
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_COPY, L"Copy...");
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_RENAME, L"Rename...");
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_DELETE, L"Delete");
+            std::vector<HBITMAP> bitmaps;
+            AppendMenuItem(hPopup, IDM_EDIT_OVERWRITE, L"Overwrite", L"\uE74E", false, bitmaps);
+            AppendMenuItem(hPopup, IDM_EDIT_COPY, L"Copy...", L"\uE8C8", false, bitmaps);
+            AppendMenuItem(hPopup, IDM_EDIT_RENAME, L"Rename...", L"\uE70F", false, bitmaps);
+            AppendMenuItem(hPopup, IDM_EDIT_DELETE, L"Delete", L"\uE74D", false, bitmaps);
             AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(hPopup, MF_STRING, IDM_EDIT_LOAD_IGNORE, L"Load (ignore display name)");
+            AppendMenuItem(hPopup, IDM_EDIT_LOAD_IGNORE, L"Load (ignore name)", L"\uE8B5", false, bitmaps);
             TrackPopupMenu(hPopup, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, NULL);
             DestroyMenu(hPopup);
+            DeleteMenuBitmaps(bitmaps);
             return 0;
         }
         // --- Header gear: the former menu bar's commands ---
@@ -4174,7 +4300,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
     }
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_WIN95_CLASSES };
     InitCommonControlsEx(&icc);
 
     // Initialize DPI from system before any window creation
