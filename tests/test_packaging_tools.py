@@ -251,5 +251,54 @@ class InstallBatTest(unittest.TestCase):
         )
 
 
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - Pillow is a packaging prerequisite
+    Image = None
+
+
+@unittest.skipUnless(Image, "Pillow not available")
+class LogoAssetsTest(unittest.TestCase):
+    """The packaged app's taskbar button and Start tile come from
+    packaging/assets, not from the window icon. The v0.3.0/v0.3.1
+    releases shipped the pre-fix outline placeholder (a hollow
+    square on a dark plate) because the release build packed a
+    stale staging copy of the assets, so the taskbar kept showing
+    the placeholder even though the repo assets had been redrawn
+    as the app monitor. Pin the artwork itself: the centre of the
+    logo is the monitor's filled screen, the plated corner is the
+    plate colour, and the unplated variant is transparent at the
+    corner. If the placeholder ever comes back, these fail."""
+
+    ASSETS = ROOT / "packaging" / "assets"
+    FILL = (80, 120, 200)   # monitor screen, generate-placeholder-icons.py
+    PLATE = (30, 30, 46)    # plated background
+
+    def pixel(self, name, xy):
+        with Image.open(self.ASSETS / name) as im:
+            return im.convert("RGBA").getpixel(xy)
+
+    def test_square44_centre_is_the_filled_monitor(self):
+        self.assertEqual(self.pixel("Square44x44Logo.png", (22, 22))[:3],
+                         self.FILL)
+        self.assertEqual(self.pixel("Square44x44Logo.png", (0, 0))[:3],
+                         self.PLATE)
+
+    def test_unplated_centre_is_the_monitor_corner_transparent(self):
+        px = self.pixel("Square44x44Logo.targetsize-48_altform-unplated.png",
+                        (24, 24))
+        self.assertEqual(px[:3], self.FILL)
+        corner = self.pixel(
+            "Square44x44Logo.targetsize-48_altform-unplated.png", (0, 0))
+        self.assertEqual(corner[3], 0)
+
+    def test_generator_still_draws_the_same_artwork(self):
+        gen = load_module("generate_placeholder_icons",
+                          "generate-placeholder-icons.py")
+        img = gen.make_icon(44, plated=True)
+        self.assertEqual(img.getpixel((22, 22))[:3], self.FILL)
+        self.assertEqual(img.getpixel((0, 0))[:3], self.PLATE)
+
+
 if __name__ == "__main__":
     unittest.main()
