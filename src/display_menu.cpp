@@ -260,7 +260,17 @@ static HBRUSH FieldBrush() {
 static ID2D1Factory* g_d2dFactory = nullptr;
 static IDWriteFactory* g_dwFactory = nullptr;
 static ID2D1DCRenderTarget* g_dcRT = nullptr;
-static IDWriteInlineObject* g_ellipsisSign = nullptr;
+// Ellipsis trimming signs, one per font family. The sign's glyph
+// is rendered in the family of the format it was created from, so
+// a single shared sign is a poisoned cache: whichever family is
+// formatted first (in practice a Segoe Fluent Icons format, for a
+// toolbar glyph) lends its font to every later text, and Fluent
+// Icons has no U+2026 - every trimmed name then ended in the
+// .notdef box instead of an ellipsis (rail names, stage tile
+// names; measured on soyo, 2026-12-19, with a standalone
+// DirectWrite probe: a Fluent-created sign reproduces the box on
+// Variable Text, a Variable-created sign renders "..." fine).
+static std::map<std::wstring, IDWriteInlineObject*> g_ellipsisSigns;
 
 static bool D2DEnsure() {
     if (g_dcRT) return true;
@@ -474,11 +484,17 @@ static IDWriteTextFormat* D2DTextFormat(
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             sizePx, L"", &fmt)))
         return nullptr;
-    if (!g_ellipsisSign)
-        g_dwFactory->CreateEllipsisTrimmingSign(fmt, &g_ellipsisSign);
-    if (g_ellipsisSign) {
+    IDWriteInlineObject* sign = nullptr;
+    auto signIt = g_ellipsisSigns.find(family);
+    if (signIt != g_ellipsisSigns.end()) {
+        sign = signIt->second;
+    } else if (SUCCEEDED(g_dwFactory->CreateEllipsisTrimmingSign(fmt, &sign)) &&
+               sign) {
+        g_ellipsisSigns[family] = sign;
+    }
+    if (sign) {
         DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        fmt->SetTrimming(&trim, g_ellipsisSign);
+        fmt->SetTrimming(&trim, sign);
     }
     fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     return fmt;
