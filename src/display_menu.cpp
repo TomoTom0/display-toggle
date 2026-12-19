@@ -79,6 +79,7 @@
 #define IDC_UPDATE_RELEASES   6003
 #define WM_UPDATE_CHECK_DONE  (WM_APP + 41)
 #define WM_UPDATE_APPLY_DONE  (WM_APP + 42)
+#define WM_STARTUP_UPDATE_DONE (WM_APP + 43)
 
 static HINSTANCE g_hInst;
 static HWND g_hMainWnd;
@@ -92,6 +93,12 @@ static HWND g_hBtnSave;
 static HWND g_hBtnLoad;
 static HWND g_hBtnEdit;
 static HWND g_hBtnAdv;
+// Set by the background update check that runs after startup when
+// the .appinstaller source has a newer package: the menu button
+// then carries a badge dot, and its popup's Check updates item is
+// tinted. Nothing about the check ever puts a window in front of
+// the launch.
+static bool g_updateBadge = false;
 static HWND g_hBtnMin;
 static HWND g_hBtnMax;
 static HWND g_hBtnClose;
@@ -736,6 +743,14 @@ static void DrawIconButton(const DRAWITEMSTRUCT* dis) {
         RECT crc = { (LONG)(x + Dpi(2)), rc.top, rc.right, rc.bottom };
         D2DDrawText(rt, L"\uE70D", crc, iconFmt, txt,
                     DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    if (id == IDC_BTN_ADV && g_updateBadge) {
+        // Update-available badge: a small accent dot riding the
+        // menu button's top-right corner. It is the whole launch
+        // surface of the update feature - no window, no prompt.
+        RECT dot = { rc.right - Dpi(12), rc.top + Dpi(4),
+                     rc.right - Dpi(4), rc.top + Dpi(12) };
+        D2DFillEllipse(rt, dot, colors.accent);
     }
     if (iconFmt) iconFmt->Release();
     if (labelFmt) labelFmt->Release();
@@ -2539,11 +2554,14 @@ static HBITMAP CreateMenuGlyphBitmap(const wchar_t* glyph, COLORREF color) {
 // text-only rather than failing the menu.
 static void AppendMenuItem(HMENU hMenu, UINT id, const wchar_t* text,
                            const wchar_t* glyph, bool grayed,
-                           std::vector<HBITMAP>& bitmaps) {
+                           std::vector<HBITMAP>& bitmaps,
+                           COLORREF tint = 0) {
     AppendMenuW(hMenu, MF_STRING | (grayed ? MF_GRAYED : 0), id, text);
     if (!glyph) return;
     HBITMAP bmp = CreateMenuGlyphBitmap(glyph,
-        grayed ? GetSysColor(COLOR_GRAYTEXT) : GetSysColor(COLOR_MENUTEXT));
+        tint != 0 ? tint
+                  : (grayed ? GetSysColor(COLOR_GRAYTEXT)
+                            : GetSysColor(COLOR_MENUTEXT)));
     if (!bmp) return;
     MENUITEMINFOW mii = {};
     mii.cbSize = sizeof(mii);
@@ -2576,7 +2594,12 @@ static void ShowHeaderPopup(HWND hwnd) {
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
     AppendMenuItem(hPopup, IDM_ADV_HISTORY, L"History", L"\uE81C", false, bitmaps);
     AppendMenuW(hPopup, MF_SEPARATOR, 0, NULL);
-    AppendMenuItem(hPopup, IDM_ADV_CHECK_UPDATE, L"Check updates", L"\uE895", false, bitmaps);
+    // While the startup check has an update waiting, the item's
+    // glyph is tinted with the accent colour - the menu-side half
+    // of the badge on the button itself.
+    AppendMenuItem(hPopup, IDM_ADV_CHECK_UPDATE, L"Check updates", L"\uE895",
+                   false, bitmaps,
+                   g_updateBadge ? ThemeGetColors().accent : 0);
     // The installed version sits greyed at the foot of the menu (the
     // usual About position). A loose (unpackaged) exe has no version
     // to state, so the item is omitted there.
@@ -3095,7 +3118,14 @@ static void StartUpdateCheck(HWND hDlg) {
 
 static void StartUpdateApply(HWND hDlg) {
     std::thread([hDlg]() {
-        auto* r = new AppUpdateResult(ApplyAppUpdate(true));
+        // Non-interactive on purpose: the interactive variant hands
+        // the screen to the App Installer window, which is exactly
+        // the interruption this flow exists to avoid. The deployment
+        // runs through the deployment service; this dialog reports
+        // the states. (The process is normally terminated by the
+        // deployment before the call returns - a returned result is
+        // the exception, and is reported the same way.)
+        auto* r = new AppUpdateResult(ApplyAppUpdate(false));
         if (!PostMessageW(hDlg, WM_UPDATE_APPLY_DONE, 0, (LPARAM)r)) delete r;
     }).detach();
 }
@@ -3142,6 +3172,12 @@ static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case UpdateCheckOutcome::UpToDate:
             text = L"No updates available. You are on version " +
                    r->currentVersion + L".";
+            // A fresh check supersedes the startup check: if it
+            // says up to date, the badge comes off.
+            if (g_updateBadge) {
+                g_updateBadge = false;
+                if (g_hBtnAdv) InvalidateRect(g_hBtnAdv, NULL, FALSE);
+            }
             break;
         case UpdateCheckOutcome::Available:
             text = L"A newer version is available. You are on version " +
@@ -3181,8 +3217,19 @@ static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SetWindowTextW(state->hText,
                            L"Update applied. Restart the app to run the new version.");
         } else {
+            // A failed update must never fail silently: the dialog
+            // keeps the reason, with the hresult when there is one,
+            // and the same result is in update-result.txt /
+            // update-status.txt under the data directory.
             std::wstring text = L"Update failed: " + r->message;
+            if (r->hresult != 0) {
+                wchar_t hr[32];
+                swprintf(hr, 32, L" (0x%08lX)", (unsigned long)r->hresult);
+                text += hr;
+            }
             SetWindowTextW(state->hText, text.c_str());
+            ShowWindow(state->hReleases, SW_SHOW);
+            EnableWindow(state->hReleases, TRUE);
         }
         return 0;
     }
@@ -3192,8 +3239,9 @@ static LRESULT CALLBACK UpdateDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (state) {
                 EnableWindow(state->hApply, FALSE);
                 SetWindowTextW(state->hText,
-                               L"Updating... App Installer finishes the update "
-                               L"and relaunches the app.");
+                               L"Updating... The app closes while the update "
+                               L"is applied; reopen it afterwards to run the "
+                               L"new version.");
                 StartUpdateApply(hwnd);
             }
             return 0;
@@ -3767,6 +3815,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     }
+    case WM_STARTUP_UPDATE_DONE: {
+        // The background launch check finished. Only an available
+        // (or required) update changes anything the user can see:
+        // the badge dot on the menu button. Every other outcome is
+        // already recorded in update-status.txt and stays silent.
+        std::unique_ptr<AppUpdateResult> r((AppUpdateResult*)lParam);
+        if (r && (r->outcome == UpdateCheckOutcome::Available ||
+                  r->outcome == UpdateCheckOutcome::Required)) {
+            g_updateBadge = true;
+            if (g_hBtnAdv) InvalidateRect(g_hBtnAdv, NULL, FALSE);
+        }
+        return 0;
+    }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         // --- Save button ---
@@ -4224,6 +4285,24 @@ static void WriteUpdateResultFile(const std::wstring& path,
     out << "message=" << ToUtf8(r.message) << "\n";
 }
 
+// The launch-time update check: a worker thread, no window, no
+// prompt - it must never compete with the app starting. The result
+// is written to update-status.txt in the data directory (the
+// diagnostic trail when a check or an update goes wrong) and posted
+// to the main window, which turns it into the menu-button badge
+// when an update is waiting. Called once from WinMain after the
+// main window is up.
+static void StartStartupUpdateCheck(HWND hwnd) {
+    std::thread([hwnd]() {
+        AppUpdateResult r = CheckForAppUpdate();
+        WriteUpdateResultFile(GetDataDir() + L"\\update-status.txt", r,
+                              "startup", false);
+        auto* heap = new AppUpdateResult(r);
+        if (!PostMessageW(hwnd, WM_STARTUP_UPDATE_DONE, 0, (LPARAM)heap))
+            delete heap;
+    }).detach();
+}
+
 // Returns the process exit code when a headless update argument was
 // given, or -1 when the GUI should start normally.
 static int RunHeadlessUpdateIfRequested() {
@@ -4422,6 +4501,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
+
+    // Background update check for this launch (see
+    // StartStartupUpdateCheck): silent, badge-only reporting.
+    StartStartupUpdateCheck(hwnd);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
