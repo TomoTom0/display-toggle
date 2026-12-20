@@ -2303,6 +2303,83 @@ static HDC g_cardBatchDC = nullptr;
 static bool g_cardBatchArmed = false;
 static bool g_cardBatchWasOpen = false;
 
+// The list's paints are rendered into a persistent memory
+// surface and presented with a single GDI BitBlt, instead of
+// painting straight onto the screen DC. The stock path pays two
+// full-area D2D DC sessions per paint - the erase bind+flush and
+// the card batch bind+flush, both against the screen DC - and
+// that per-step surface work is what made scrolling heavy: one
+// scroll step cost about a full 60 Hz frame at 1500x950. With
+// the surface there is one D2D session per paint, into the
+// memory DC (the batch opens by filling the full glass into
+// memory, which takes over the erase session's job, so
+// WM_ERASEBKGND is a no-op while the surface exists), and the
+// finished surface is blitted once. Measured on soyo (scroll
+// weight round 4): step cost roughly halves at both the default
+// size (9.9 -> 4.4 ms) and 1500x950 (15.7 -> 7.8 ms), with the
+// same paint counts and pixel-equivalent output on the real
+// screen. Note: PrintWindow (PW_RENDERFULLCONTENT) does not
+// reflect the out-of-paint BitBlt presentation, so screen
+// captures of this window must be real-screen grabs.
+static HDC g_surfMemDC = nullptr;
+static HBITMAP g_surfBmp = nullptr;
+static HBITMAP g_surfOldBmp = nullptr;
+static int g_surfW = 0, g_surfH = 0;
+static bool g_surfActive = false;
+
+static bool SurfEnsure(HWND hwnd, const RECT& crc) {
+    int w = crc.right - crc.left, h = crc.bottom - crc.top;
+    if (w <= 0 || h <= 0) return false;
+    if (g_surfMemDC && g_surfW == w && g_surfH == h) return true;
+    if (g_surfMemDC) {
+        SelectObject(g_surfMemDC, g_surfOldBmp);
+        DeleteObject(g_surfBmp);
+        DeleteDC(g_surfMemDC);
+        g_surfMemDC = nullptr;
+        g_surfBmp = nullptr;
+        g_surfOldBmp = nullptr;
+    }
+    HDC ref = GetDC(hwnd);
+    if (!ref) return false;
+    g_surfMemDC = CreateCompatibleDC(ref);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    g_surfBmp = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, &bits,
+                                 nullptr, 0);
+    ReleaseDC(hwnd, ref);
+    if (!g_surfMemDC || !g_surfBmp) {
+        if (g_surfMemDC) { DeleteDC(g_surfMemDC); g_surfMemDC = nullptr; }
+        if (g_surfBmp) { DeleteObject(g_surfBmp); g_surfBmp = nullptr; }
+        return false;
+    }
+    g_surfOldBmp = (HBITMAP)SelectObject(g_surfMemDC, g_surfBmp);
+    g_surfW = w;
+    g_surfH = h;
+    return true;
+}
+
+static void SurfFree() {
+    if (g_surfMemDC) {
+        SelectObject(g_surfMemDC, g_surfOldBmp);
+        DeleteDC(g_surfMemDC);
+        g_surfMemDC = nullptr;
+    }
+    if (g_surfBmp) {
+        DeleteObject(g_surfBmp);
+        g_surfBmp = nullptr;
+    }
+    g_surfOldBmp = nullptr;
+    g_surfW = 0;
+    g_surfH = 0;
+    g_surfActive = false;
+}
+
 static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     RECT rc = dis->rcItem;
     const auto& colors = ThemeGetColors();
@@ -2310,17 +2387,24 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     GetClientRect(dis->hwndItem, &listRc);
     ID2D1RenderTarget* rt = nullptr;
     bool ownBatch = true;
-    if (g_cardBatchArmed && g_cardBatchRT && g_cardBatchDC == dis->hDC) {
+    HDC targetDC = g_surfActive ? g_surfMemDC : dis->hDC;
+    if (g_cardBatchArmed && g_cardBatchRT && g_cardBatchDC == targetDC) {
         rt = g_cardBatchRT;
         ownBatch = false;
     } else {
-        rt = D2DBegin(dis->hDC, listRc);
+        rt = D2DBegin(targetDC, listRc);
         if (!rt) return;
         if (g_cardBatchArmed) {
             g_cardBatchRT = rt;
-            g_cardBatchDC = dis->hDC;
+            g_cardBatchDC = targetDC;
             g_cardBatchWasOpen = true;
             ownBatch = false;
+            if (g_surfActive) {
+                // WM_ERASEBKGND is a no-op while the surface
+                // exists; the batch opens by laying the full
+                // surface glass into memory instead.
+                FillRailGlassCached(rt, listRc, listRc.bottom);
+            }
         }
     }
     // The rail is one glass surface: rows paint on the frosted
@@ -2429,7 +2513,11 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
 static void CloseCardBatchIfLast(const DRAWITEMSTRUCT* dis) {
     if (!g_cardBatchRT) return;
     RECT clip;
-    int cb = GetClipBox(dis->hDC, &clip);
+    // Decide against the batch's own DC. On the surface path
+    // that is the memory DC, whose clip box is the full surface,
+    // so the batch closes at the last visible card (or in the
+    // list proc's post-paint pass for partial paints).
+    int cb = GetClipBox(g_cardBatchDC, &clip);
     if (cb == ERROR) return;  // cannot decide; the post-paint pass retries
     HWND hList = dis->hwndItem;
     RECT listRc;
@@ -2463,7 +2551,15 @@ static void CloseCardBatchIfLast(const DRAWITEMSTRUCT* dis) {
 // is the surface.
 static LRESULT CALLBACK ProfileListProc(HWND hwnd, UINT msg,
                                         WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCDESTROY) {
+        SurfFree();
+    }
     if (msg == WM_ERASEBKGND) {
+        // While the memory surface exists, paints are rendered
+        // into it and blitted over the whole client, so there is
+        // nothing to erase on the screen DC - the D2D erase
+        // session is exactly what the surface path removes.
+        if (g_surfMemDC) return 1;
         // While a card batch is open on this DC the surface is
         // being painted by the cards themselves (each starts with
         // the glass); a second bind here would fight the batch.
@@ -2490,15 +2586,44 @@ static LRESULT CALLBACK ProfileListProc(HWND hwnd, UINT msg,
         // (closed here as a best effort), or a paint that drew no
         // cards at all, which still needs the surface outline -
         // drawn in its own small pass, as before the batching.
+        RECT crc;
+        GetClientRect(hwnd, &crc);
+        g_surfActive = SurfEnsure(hwnd, crc);
         g_cardBatchArmed = true;
         g_cardBatchWasOpen = false;
         LRESULT r = CallWindowProcW(g_profileListOldProc, hwnd, msg,
                                     wParam, lParam);
         g_cardBatchArmed = false;
-        RECT crc;
-        GetClientRect(hwnd, &crc);
         const auto& colors = ThemeGetColors();
-        if (g_cardBatchRT) {
+        if (g_surfActive) {
+            // Close out the memory rendering (a batch the cards
+            // left open, or a no-card paint that still needs its
+            // glass + outline), then present with one GDI blit.
+            if (g_cardBatchRT) {
+                D2DStrokeRounded(g_cardBatchRT, crc, (float)Dpi(16),
+                    BlendColor(colors.controlBorder, colors.glass, 0.45),
+                    1.0f);
+                D2DEnd();
+                g_cardBatchRT = nullptr;
+                g_cardBatchDC = nullptr;
+            } else if (!g_cardBatchWasOpen) {
+                if (ID2D1RenderTarget* rt = D2DBegin(g_surfMemDC, crc)) {
+                    FillRailGlassCached(rt, crc, crc.bottom);
+                    D2DStrokeRounded(rt, crc, (float)Dpi(16),
+                        BlendColor(colors.controlBorder, colors.glass,
+                                   0.45),
+                        1.0f);
+                    D2DEnd();
+                }
+            }
+            HDC screen = GetDC(hwnd);
+            if (screen) {
+                BitBlt(screen, 0, 0, crc.right, crc.bottom,
+                       g_surfMemDC, 0, 0, SRCCOPY);
+                ReleaseDC(hwnd, screen);
+            }
+            g_surfActive = false;
+        } else if (g_cardBatchRT) {
             D2DStrokeRounded(g_cardBatchRT, crc, (float)Dpi(16),
                 BlendColor(colors.controlBorder, colors.glass, 0.45),
                 1.0f);
