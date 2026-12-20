@@ -118,6 +118,91 @@ static WNDPROC g_profileListOldProc = nullptr;
 // Profile-card row height (already DPI-scaled), fitted by WM_SIZE
 // so the cards fill the left column like the design sample's do.
 static int g_cardItemHeight = 66;
+
+// --- The rail's own scrollbar -------------------------------------
+// The rail used to rely on the stock listbox's WS_VSCROLL bar: an
+// OS-drawn flat #F0F0F0 slab with square corners running the full
+// height of a frosted-glass, rounded-corner surface, its idle
+// thumb a 3 px grey hairline - and, because the bar came and went
+// with the profile count, the cards and names changed width by
+// the bar's 21 px whenever it appeared. The user rejected that
+// bar outright, so the list is now created WITHOUT WS_VSCROLL
+// (its scrolling - top index, keyboard, drag-select - does not
+// depend on the bar) and ProfileListProc draws and operates a
+// glass-matched bar itself: a translucent groove and thumb inset
+// inside the rail's rounded outline, widening and taking the
+// accent colour while hovered or dragged. A strip at the right
+// of the client area is reserved for the bar at all times, so a
+// card's width - and the name's - is the same whether the bar is
+// showing or not.
+static int RailBarReserve() { return Dpi(16); }
+
+static bool g_railBarHover = false;
+static bool g_railBarDrag = false;
+static int g_railBarGrabDy = 0;    // pointer y minus thumb top, at grab
+static int g_railBarWheelRem = 0;  // sub-notch wheel delta carried over
+
+struct RailBarMetrics {
+    bool active = false;  // the content overflows the client height
+    RECT strip = {};      // the reserved zone at the client's right
+    RECT track = {};      // the groove the thumb travels in
+    RECT thumb = {};      // the thumb's current rectangle
+    int itemH = 0;
+    int maxTop = 0;       // largest top index that fills the rail
+    int page = 1;         // items per page step (track click)
+};
+
+// Fills m from the list's current state. Returns false when the
+// list is not ready (no items yet); m.active says whether a bar
+// is needed at all.
+static bool RailBarCompute(HWND hwnd, RailBarMetrics& m) {
+    m = RailBarMetrics{};
+    if (!hwnd) return false;
+    RECT crc;
+    GetClientRect(hwnd, &crc);
+    int count = (int)SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
+    if (count <= 0) return false;
+    int itemH = (int)SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0);
+    if (itemH <= 0) itemH = g_cardItemHeight;
+    if (itemH <= 0) return false;
+    m.itemH = itemH;
+    m.strip = { crc.right - RailBarReserve(), crc.top, crc.right,
+                crc.bottom };
+    int contentH = count * itemH;
+    int viewH = crc.bottom - crc.top;
+    m.page = viewH / itemH;
+    if (m.page < 1) m.page = 1;
+    if (contentH <= viewH) return true;  // no bar; the strip stays empty
+    m.active = true;
+    int maxOffset = contentH - viewH;
+    m.maxTop = (maxOffset + itemH - 1) / itemH;
+    int cx = (m.strip.left + m.strip.right) / 2;
+    int trackW = Dpi(6);
+    m.track = { cx - trackW / 2, crc.top + Dpi(10),
+                cx - trackW / 2 + trackW, crc.bottom - Dpi(10) };
+    int trackH = m.track.bottom - m.track.top;
+    int thumbH = trackH * viewH / contentH;
+    if (thumbH < Dpi(24)) thumbH = Dpi(24);
+    if (thumbH > trackH) thumbH = trackH;
+    int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+    int offset = top * itemH;
+    if (offset > maxOffset) offset = maxOffset;
+    int thumbTop = m.track.top;
+    if (maxOffset > 0 && trackH > thumbH)
+        thumbTop += (int)((long long)(trackH - thumbH) * offset / maxOffset);
+    int thumbW = (g_railBarDrag || g_railBarHover) ? Dpi(12) : Dpi(8);
+    m.thumb = { cx - thumbW / 2, thumbTop, cx - thumbW / 2 + thumbW,
+                thumbTop + thumbH };
+    return true;
+}
+
+// Invalidates only the bar's strip; the cards redraw their glass
+// themselves, so a hover change costs one narrow repaint.
+static void RailBarInvalidate(HWND hwnd) {
+    RailBarMetrics m;
+    if (!RailBarCompute(hwnd, m)) return;
+    InvalidateRect(hwnd, &m.strip, FALSE);
+}
 static HFONT g_hFont;
 static HFONT g_hFontBold;
 static bool g_nameEditFocused = false;
@@ -2335,7 +2420,14 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     const auto& card = g_profileCards[idx];
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
+    // The card's content stops at the scrollbar's reserved strip:
+    // the strip is the bar's zone whether the bar is showing or
+    // not, so the highlight, miniature and name keep exactly the
+    // same width in both states. (The glass fill above still spans
+    // the full client width - the bar sits on the glass.)
     RECT rowRc = rc;
+    int contentRight = listRc.right - RailBarReserve();
+    if (rowRc.right > contentRight) rowRc.right = contentRight;
     InflateRect(&rowRc, -Dpi(5), -Dpi(3));
     if (selected) {
         D2DFillRounded(rt, rowRc, (float)Dpi(10),
@@ -2417,6 +2509,28 @@ static void DrawProfileCard(const DRAWITEMSTRUCT* dis) {
     if (ownBatch) D2DEnd();
 }
 
+// Draws the rail's own scrollbar into an already-open render
+// target, over the cards: a translucent groove inset inside the
+// rail's rounded outline, and a thumb that sits in the glass -
+// a translucent shade of the text colour - firms up on hover,
+// and takes the accent colour while it is being dragged. When
+// the content fits, nothing is drawn: the reserved strip just
+// stays glass, which is what keeps the card widths constant.
+static void DrawRailScrollBar(ID2D1RenderTarget* rt, HWND hwnd) {
+    RailBarMetrics m;
+    if (!RailBarCompute(hwnd, m) || !m.active) return;
+    const auto& colors = ThemeGetColors();
+    float trackR = (m.track.right - m.track.left) / 2.0f;
+    D2DFillRounded(rt, m.track, trackR, colors.text, 0.10f);
+    float thumbR = (m.thumb.right - m.thumb.left) / 2.0f;
+    if (g_railBarDrag)
+        D2DFillRounded(rt, m.thumb, thumbR, colors.accent, 0.92f);
+    else if (g_railBarHover)
+        D2DFillRounded(rt, m.thumb, thumbR, colors.text, 0.52f);
+    else
+        D2DFillRounded(rt, m.thumb, thumbR, colors.text, 0.34f);
+}
+
 // Closes the shared card batch when the card just drawn is the
 // last one this paint will draw, and strokes the rail's rounded
 // outline into the batch (its place in the old post-paint pass).
@@ -2448,6 +2562,10 @@ static void CloseCardBatchIfLast(const DRAWITEMSTRUCT* dis) {
     const auto& colors = ThemeGetColors();
     D2DStrokeRounded(g_cardBatchRT, listRc, (float)Dpi(16),
         BlendColor(colors.controlBorder, colors.glass, 0.45), 1.0f);
+    // The scrollbar goes into the batch too, while it is open:
+    // drawing it in a separate pass after the paint would cost
+    // a second full-surface Begin/End on every scroll step.
+    DrawRailScrollBar(g_cardBatchRT, dis->hwndItem);
     D2DEnd();
     g_cardBatchRT = nullptr;
     g_cardBatchDC = nullptr;
@@ -2502,20 +2620,161 @@ static LRESULT CALLBACK ProfileListProc(HWND hwnd, UINT msg,
             D2DStrokeRounded(g_cardBatchRT, crc, (float)Dpi(16),
                 BlendColor(colors.controlBorder, colors.glass, 0.45),
                 1.0f);
+            DrawRailScrollBar(g_cardBatchRT, hwnd);
             D2DEnd();
             g_cardBatchRT = nullptr;
             g_cardBatchDC = nullptr;
         } else if (!g_cardBatchWasOpen) {
+            // No card was drawn this paint (an empty stretch of
+            // surface): the outline and the bar need their own
+            // small pass. When a batch was opened and closed by
+            // CloseCardBatchIfLast, both already went into it.
             HDC hdc = GetDC(hwnd);
             if (ID2D1RenderTarget* rt = D2DBegin(hdc, crc)) {
                 D2DStrokeRounded(rt, crc, (float)Dpi(16),
-                    BlendColor(colors.controlBorder, colors.glass, 0.45),
+                    BlendColor(colors.controlBorder, colors.glass,
+                               0.45),
                     1.0f);
+                DrawRailScrollBar(rt, hwnd);
                 D2DEnd();
             }
             ReleaseDC(hwnd, hdc);
         }
         return r;
+    }
+    if (msg == WM_MOUSEWHEEL) {
+        // The list no longer has the native bar's style, so its
+        // scrolling is done here: honour the system wheel-lines
+        // setting (or a page at a time), and carry sub-notch
+        // deltas over between events so high-resolution wheels
+        // and trackpads still accumulate into motion.
+        RailBarMetrics m;
+        if (RailBarCompute(hwnd, m) && m.active) {
+            g_railBarWheelRem += GET_WHEEL_DELTA_WPARAM(wParam);
+            int notches = g_railBarWheelRem / WHEEL_DELTA;
+            g_railBarWheelRem -= notches * WHEEL_DELTA;
+            if (notches != 0) {
+                UINT lines = 3;
+                SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0,
+                                      &lines, 0);
+                int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX,
+                                            0, 0);
+                int nt = (lines == WHEEL_PAGESCROLL)
+                             ? top - notches * m.page
+                             : top - notches * (int)lines;
+                if (nt < 0) nt = 0;
+                if (nt > m.maxTop) nt = m.maxTop;
+                if (nt != top) {
+                    SendMessageW(hwnd, LB_SETTOPINDEX, nt, 0);
+                    RailBarInvalidate(hwnd);
+                }
+            }
+        }
+        return 0;
+    }
+    if (msg == WM_MOUSEMOVE) {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (g_railBarDrag) {
+            // The grabbed point of the thumb stays under the
+            // pointer; the resulting offset snaps to whole rows,
+            // which is the list's own scrolling granularity.
+            RailBarMetrics m;
+            if (RailBarCompute(hwnd, m) && m.active) {
+                int travel = (m.track.bottom - m.track.top) -
+                             (m.thumb.bottom - m.thumb.top);
+                RECT crc;
+                GetClientRect(hwnd, &crc);
+                int count = (int)SendMessageW(hwnd, LB_GETCOUNT,
+                                              0, 0);
+                int maxOffset = count * m.itemH -
+                                (crc.bottom - crc.top);
+                if (travel > 0 && maxOffset > 0) {
+                    double frac = (double)(pt.y - g_railBarGrabDy -
+                                           m.track.top) / travel;
+                    if (frac < 0) frac = 0;
+                    if (frac > 1) frac = 1;
+                    int offset = (int)(frac * maxOffset + 0.5);
+                    int nt = (offset + m.itemH / 2) / m.itemH;
+                    // The ends of the travel are exact: a drag
+                    // to the very bottom lands on maxTop (the
+                    // last row fully in view), not on the row
+                    // the rounded offset happens to name.
+                    if (frac >= 1.0) nt = m.maxTop;
+                    if (frac <= 0.0) nt = 0;
+                    if (nt < 0) nt = 0;
+                    if (nt > m.maxTop) nt = m.maxTop;
+                    int top = (int)SendMessageW(hwnd,
+                                                LB_GETTOPINDEX, 0, 0);
+                    if (nt != top)
+                        SendMessageW(hwnd, LB_SETTOPINDEX, nt, 0);
+                }
+                RailBarInvalidate(hwnd);
+            }
+            return 0;
+        }
+        RailBarMetrics m;
+        bool over = RailBarCompute(hwnd, m) && m.active &&
+                    PtInRect(&m.strip, pt);
+        if (over) {
+            TRACKMOUSEEVENT tme = {};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+        }
+        if (over != g_railBarHover) {
+            g_railBarHover = over;
+            RailBarInvalidate(hwnd);
+        }
+        // Fall through: the stock proc tracks drag-selection.
+    }
+    if (msg == WM_MOUSELEAVE) {
+        if (g_railBarHover && !g_railBarDrag) {
+            g_railBarHover = false;
+            RailBarInvalidate(hwnd);
+        }
+        // Fall through.
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RailBarMetrics m;
+        if (RailBarCompute(hwnd, m) && m.active &&
+            PtInRect(&m.strip, pt)) {
+            if (PtInRect(&m.thumb, pt)) {
+                g_railBarDrag = true;
+                g_railBarGrabDy = pt.y - m.thumb.top;
+                SetCapture(hwnd);
+                RailBarInvalidate(hwnd);
+            } else {
+                // Track click: page toward the pointer.
+                int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX,
+                                            0, 0);
+                int nt = (pt.y < m.thumb.top) ? top - m.page
+                                             : top + m.page;
+                if (nt < 0) nt = 0;
+                if (nt > m.maxTop) nt = m.maxTop;
+                if (nt != top) {
+                    SendMessageW(hwnd, LB_SETTOPINDEX, nt, 0);
+                    RailBarInvalidate(hwnd);
+                }
+            }
+            return 0;  // the bar took it; no selection change
+        }
+    }
+    if (msg == WM_LBUTTONUP && g_railBarDrag) {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        g_railBarDrag = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        RailBarMetrics m;
+        g_railBarHover = RailBarCompute(hwnd, m) && m.active &&
+                         PtInRect(&m.strip, pt);
+        RailBarInvalidate(hwnd);
+        return 0;
+    }
+    if (msg == WM_CAPTURECHANGED && g_railBarDrag) {
+        g_railBarDrag = false;
+        RailBarInvalidate(hwnd);
+        // Fall through.
     }
     return CallWindowProcW(g_profileListOldProc, hwnd, msg,
                            wParam, lParam);
@@ -3520,9 +3779,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_hBtnClose = CreateIconBtn(hwnd, L"", IDC_BTN_CLOSE, 0, 0, 30, 28);
 
         // Create all controls at dummy position; WM_SIZE will layout them
+        // No WS_VSCROLL: the rail draws and operates its own
+        // scrollbar (see RailBarCompute / ProfileListProc). The
+        // stock bar was an OS-drawn flat slab on a glass surface,
+        // and its coming and going changed the card widths.
         g_hProfileList = CreateWindowExW(0, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_OWNERDRAWVARIABLE |
-            LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+            LBS_HASSTRINGS | WS_TABSTOP,
             0, 0, 100, 100, hwnd, (HMENU)(intptr_t)IDC_LIST_PROFILES, g_hInst, NULL);
         SetFont(g_hProfileList);
         g_profileListOldProc = (WNDPROC)SetWindowLongPtrW(
